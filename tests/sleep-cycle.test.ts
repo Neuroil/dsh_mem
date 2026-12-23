@@ -24,32 +24,24 @@ import {
   type SleepStoreLike,
 } from '../src/sleep-cycle.js'
 import { qaF1 } from '../src/metrics.js'
-import type { Config } from '../src/config.js'
+import { estimateTokens } from '../src/tokens.js'
+import { Config } from '../src/config.js'
 import type { EmbeddingProvider, InternalLlm, MemoryRecord, SemanticNode } from '../src/types.js'
 
 // ---- 测试基建 ----
 
-const BASE_CONFIG: Config = {
-  storage: { backend: 'json', unit: 'dsh_mem', version: 1, workspaceScope: false },
-  embedding: { mode: 'deterministic', endpoint: '', model: '', apiKey: '', timeoutMs: 5_000, dimensions: 8, batchSize: 8 },
-  reranker: { mode: 'deterministic', endpoint: '', model: '', apiKey: '', timeoutMs: 5_000 },
-  llm: { provider: 'deepseek', model: 'deepseek-chat', temperature: 0, maxTokens: 2048 },
-  write: { messageWindow: 10, maxCandidates: 8, minImportance: 3, contradictionTopK: 5, contradictionMinCos: 0.8 },
+const BASE_CONFIG = Config({
+  embedding: { mode: 'deterministic', dimensions: 8, batchSize: 8 },
   retrieval: { l0TopK: 100, cslsTopK: 20, rerankTopK: 8, mmrTopK: 5, mmrLambda: 0.6, cslsK: 10, contextTurns: 3, coldCueBoost: 0.1, cueThreshold: 0.3, pprSeedK: 8, pprDamping: 0.5, pprWeight: 0.2 },
   tier: { hotThreshold: 8, coldThreshold: 2 },
   score: { useGain: 0.5, suppressPenalty: 0.05, decayTauDays: 180, rejudgeEma: 0.5 },
   sleep: {
-    enabled: true, minNewMemories: 10, clusterCos: 0.75, clusterMinSize: 3, qaPairCount: 3,
+    enabled: true, minNewMemories: 10, batchSize: 128, maxTokens: 8192, clusterCos: 0.75, clusterMinSize: 3, qaPairCount: 3,
     qaF1Threshold: 0.8, epiThreshold: 0.5, conWindow: 1000, conAttachSigma: 0.5,
     conNewNodeSigma: -1, conNewNodeMinImp: 7, attachGain: 0.5,
   },
-  section: { enabled: true, maxMemories: 5, header: 'memories:' },
-  tool: { enabled: true, maxResults: 5 },
-  intake: { session: { enabled: true, acceptSourceKinds: ['user'] } },
-  emotion: { workspaces: [], alpha: 0.15, tauHours: 4, disclose: false },
   graph: { synonymCos: 0.8, maxDegree: 8 },
-  inspire: { counterProbability: 0.25 },
-}
+})
 
 /** 覆写 sleep 段超参（其余段沿用 BASE_CONFIG）。 */
 function withSleep(over: Partial<Config['sleep']>): Config {
@@ -136,11 +128,11 @@ class FakeStore implements SleepStoreLike {
 
 /** 按调用序回放预置回复的假 LLM；耗尽即抛错（兼作“不应再被调用”的哨兵）。 */
 class FakeLlm implements InternalLlm {
-  readonly calls: Array<{ system: string; user: string }> = []
+  readonly calls: Array<{ system: string; user: string; maxOutputTokens?: number }> = []
   private readonly queue: string[]
   constructor(replies: readonly string[]) { this.queue = [...replies] }
-  async complete(system: string, user: string, _signal?: AbortSignal): Promise<string> {
-    this.calls.push({ system, user })
+  async complete(system: string, user: string, _signal?: AbortSignal, maxOutputTokens?: number): Promise<string> {
+    this.calls.push({ system, user, maxOutputTokens })
     const reply = this.queue.shift()
     if (reply === undefined) throw new Error('FakeLlm 无更多预置回复')
     return reply
@@ -668,17 +660,17 @@ describe('SleepCycle.run', () => {
     expect(llm.calls).toHaveLength(5)
   })
 
-  it('signal.aborted 且 LLM 抛错 → run() rejects（错误不被吞，未走到刷新）', async () => {
+  it('已中止的 signal 直接拒绝执行，不发起模型调用或刷新', async () => {
     const store = new FakeStore()
     for (let i = 1; i <= 3; i++) store.records.set(`m${i}`, makeRecord({ id: `m${i}` }))
-    const llm = new FakeLlm([]) // 第一次 complete 即抛（解析重试一次后仍失败）
+    const llm = new FakeLlm([])
     const { provider } = makeEmbedding()
     const controller = new AbortController()
     controller.abort()
     const cycle = new SleepCycle({ llm, embedding: provider, store, config: BASE_CONFIG })
 
     await expect(cycle.run(controller.signal)).rejects.toThrow()
-    expect(llm.calls).toHaveLength(2) // 解析失败重试一次
+    expect(llm.calls).toHaveLength(0)
     expect(store.refreshed).toEqual([]) // 中止上抛 → 未执行第 7 步
     expect(store.nodes.size).toBe(0)
     for (const id of ['m1', 'm2', 'm3']) {
@@ -798,5 +790,166 @@ describe('SleepCycle.run', () => {
     for (const id of ['m1', 'm2', 'm3']) {
       expect(store.records.get(id)!.time_meta.compressed_at).toBe(at)
     }
+  })
+})
+
+describe('增量睡眠', () => {
+  it('新成员唤醒旧簇；旧簇未变时不重复调用模型，维护仍轮转', async () => {
+    const store = new FakeStore()
+    for (const id of ['a', 'b', 'c']) store.records.set(id, makeRecord({ id }))
+    store.nodes.set('n1', makeNode())
+    const replies = [gistReply('偏好简洁'), ...qaPerfect([{ q: '偏好？', a: '简洁' }])]
+    const llm = new FakeLlm([...replies, ...replies])
+    const { provider, embed } = makeEmbedding()
+    const cycle = new SleepCycle({ llm, embedding: provider, store, config: withSleep({ epiThreshold: 1 }) })
+
+    expect((await cycle.run()).clusters[0]?.route).toBe('stayed')
+    expect((await cycle.run()).clusters).toEqual([])
+    expect(llm.calls).toHaveLength(3)
+    expect(store.refreshed).toHaveLength(6)
+    store.records.set('d', makeRecord({ id: 'd' }))
+    expect((await cycle.run()).clusters[0]?.members).toEqual(['a', 'b', 'c', 'd'])
+    expect(llm.calls).toHaveLength(6)
+    expect(embed.mock.calls.filter(([texts]) => texts.length === M6_PROBES.length)).toHaveLength(1)
+  })
+
+  it('有积压时新写入也能找到轮转批次外的旧邻居；失效和已归档记录不参与', async () => {
+    const store = new FakeStore()
+    for (const id of ['a', 'b']) store.records.set(id, makeRecord({ id, flags: { incompressible: true } }))
+    for (let i = 1; i < 7; i++) store.records.set(`m${i}`, makeRecord({ id: `m${i}`, embedding: unit(i) }))
+    store.records.set('old', makeRecord({ id: 'old', flags: { compressed_into: 'old-node' } }))
+    store.records.set('bad', makeRecord({ id: 'bad', time_meta: { created_at: 1, valid_at: 1, invalid_at: 2 } }))
+    const llm = new FakeLlm([gistReply('短答'), '[]'])
+    const { provider } = makeEmbedding()
+    const cycle = new SleepCycle({ llm, store, embedding: provider, config: withSleep({ batchSize: 3 }) })
+
+    expect((await cycle.run()).clusters).toEqual([])
+    store.records.set('new', makeRecord({ id: 'new' }))
+    const result = await cycle.run()
+    expect(result.clusters[0]?.members).toEqual(['a', 'b', 'new'])
+    expect(result.refreshedRecords).toBe(3)
+    expect(llm.calls).toHaveLength(2)
+  })
+
+  it('维护总量有界；即使不断新增，旧记录和节点均按 FIFO 轮到，并跳过已删除的项', async () => {
+    const store = new FakeStore()
+    for (let i = 0; i < 5; i++) {
+      store.records.set(`m${i}`, makeRecord({ id: `m${i}`, embedding: unit(i) }))
+      store.nodes.set(`n${i}`, makeNode({ id: `n${i}` }))
+    }
+    const cycle = new SleepCycle({
+      llm: new FakeLlm([]), store, embedding: makeEmbedding().provider, config: withSleep({ batchSize: 2 }),
+    })
+    for (let i = 0; i < 4; i++) {
+      const result = await cycle.run()
+      expect(result.refreshedRecords + result.refreshedNodes.length).toBe(2)
+      expect(result.decayedRecords + result.decayedNodes).toBe(2)
+      store.records.delete('m3')
+      store.nodes.delete('n3')
+      store.records.set(`extra${i}`, makeRecord({ id: `extra${i}`, embedding: unit(6) }))
+      store.nodes.set(`more${i}`, makeNode({ id: `more${i}` }))
+    }
+    expect(store.refreshed.map((r) => r.id)).toEqual(['m0', 'm1', 'm2', 'm4'])
+    expect(store.nodeRefreshed.map((r) => r.id)).toEqual(['n0', 'n1', 'n2', 'n4'])
+  })
+
+  it('只处理完整分量：批尾放不下的簇下次先处理；大于整批的簇不截断', async () => {
+    const store = new FakeStore()
+    store.records.set('single', makeRecord({ id: 'single', embedding: unit(2) }))
+    for (let i = 0; i < 3; i++) store.records.set(`a${i}`, makeRecord({ id: `a${i}` }))
+    for (let i = 0; i < 4; i++) store.records.set(`b${i}`, makeRecord({ id: `b${i}`, embedding: unit(1) }))
+    const llm = new FakeLlm([gistReply('短答'), '[]'])
+    const cycle = new SleepCycle({
+      llm, store, embedding: makeEmbedding().provider, config: withSleep({ batchSize: 3 }),
+    })
+    expect((await cycle.run()).clusters).toEqual([])
+    expect((await cycle.run()).clusters[0]?.members).toEqual(['a0', 'a1', 'a2'])
+    expect((await cycle.run()).clusters).toEqual([])
+    expect((await cycle.run()).clusters).toEqual([])
+    expect(llm.calls).toHaveLength(2)
+    for (let i = 0; i < 4; i++) expect(store.records.get(`b${i}`)?.flags).toEqual({})
+  })
+})
+
+describe('睡眠 Token 预算', () => {
+  function setup(replies: string[], maxTokens: number) {
+    const store = new FakeStore()
+    for (const id of ['a', 'b', 'c']) store.records.set(id, makeRecord({ id }))
+    const llm = new FakeLlm(replies)
+    const { provider, embed } = makeEmbedding()
+    const logs: string[] = []
+    const cycle = new SleepCycle({
+      llm, store, embedding: provider, config: withSleep({ maxTokens, epiThreshold: 1 }), log: (msg) => logs.push(msg),
+    })
+    return { store, llm, cycle, embed, logs }
+  }
+
+  it('过小预算不调用模型和探针，仍执行维护且不误标不可压缩', async () => {
+    const { store, llm, cycle, embed } = setup([], 1)
+    const result = await cycle.run()
+    expect(result.clusters).toEqual([])
+    expect(result.refreshedRecords).toBe(3)
+    expect(llm.calls).toHaveLength(0)
+    expect(embed).not.toHaveBeenCalled()
+    for (const r of store.records.values()) expect(r.flags).toEqual({})
+  })
+
+  it('实际提示和回复逐次扣减（包括无效 JSON）；预算中断的 QA 不归档，下一轮可重试', async () => {
+    const bad = '不是 JSON'
+    const replies = [gistReply('简洁'), ...qaPerfect([{ q: '偏好？', a: '简洁' }])]
+    const reference = setup(replies, 8192)
+    await reference.cycle.run()
+    const [gist, qa, answer] = reference.llm.calls
+    const cost = (call: { system: string; user: string }) => estimateTokens(call.system) + estimateTokens(call.user)
+    const limit = 2 * cost(gist!) + estimateTokens(bad) + estimateTokens(replies[0]!)
+      + cost(qa!) + estimateTokens(replies[1]!) + cost(answer!)
+    const { store, llm, cycle } = setup([bad, ...replies.slice(0, 2), ...replies], limit)
+
+    expect((await cycle.run()).clusters).toEqual([])
+    expect(llm.calls.map((call) => call.maxOutputTokens)).toEqual([
+      limit - cost(gist!),
+      limit - 2 * cost(gist!) - estimateTokens(bad),
+      estimateTokens(replies[1]!) + cost(answer!),
+    ])
+    expect(store.nodes.size).toBe(0)
+    for (const r of store.records.values()) expect(r.flags).toEqual({})
+    expect((await cycle.run()).clusters[0]?.route).toBe('new_node')
+    expect(llm.calls).toHaveLength(6)
+  })
+
+  it('多簇共用一个周期预算；未分到预算的簇留到下一轮，闸门拒收的簇不重复处理', async () => {
+    const replies = [gistReply('简洁'), '[]']
+    const reference = setup(replies, 8192)
+    await reference.cycle.run()
+    const limit = reference.llm.calls.reduce((sum, call, i) =>
+      sum + estimateTokens(call.system) + estimateTokens(call.user) + estimateTokens(replies[i]!), 0)
+    const { cycle, llm, store } = setup([...replies, ...replies], limit)
+    for (const id of ['d', 'e', 'f']) store.records.set(id, makeRecord({ id, embedding: unit(1) }))
+
+    expect((await cycle.run()).clusters.map((c) => c.members)).toEqual([['a', 'b', 'c']])
+    expect(llm.calls).toHaveLength(2)
+    expect(store.records.get('d')?.flags).toEqual({})
+    expect((await cycle.run()).clusters.map((c) => c.members)).toEqual([['d', 'e', 'f']])
+    expect(llm.calls).toHaveLength(4)
+  })
+
+  it('超出剩余估算额度的回复不能触发写入，也不再请求重试', async () => {
+    const { cycle, llm, store, embed } = setup([gistReply('长'.repeat(1000))], 500)
+    expect((await cycle.run()).clusters).toEqual([])
+    expect(llm.calls).toHaveLength(1)
+    expect(embed).not.toHaveBeenCalled()
+    expect(store.nodes.size).toBe(0)
+    for (const r of store.records.values()) expect(r.flags).toEqual({})
+  })
+
+  it('旧记忆和模型生成的 gist 中的密钥不会传到下游、日志或存储', async () => {
+    const key = 'sk-fake0123456789'
+    const { cycle, llm, store, embed, logs } = setup([
+      gistReply(`用户喜欢短答 ${key}`), ...qaPerfect([{ q: '偏好？', a: '简洁' }]),
+    ], 8192)
+    store.records.set('a', makeRecord({ id: 'a', text: `用户喜欢短答 ${key}` }))
+    const result = await cycle.run()
+    expect(result.clusters[0]?.route).toBe('new_node')
+    expect(JSON.stringify([llm.calls, embed.mock.calls, logs, result, ...store.nodes.values()])).not.toContain(key)
   })
 })

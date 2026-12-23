@@ -1,25 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import { WritePipeline, type MemoryStoreLike } from '../src/write-path.js'
-import type { Config } from '../src/config.js'
+import { Config } from '../src/config.js'
 import type { EmbeddingProvider, InternalLlm, MemoryRecord, SemanticNode } from '../src/types.js'
 
-const config: Config = {
-  storage: { backend: 'json', unit: 'dsh_mem', version: 1, workspaceScope: false },
-  embedding: { mode: 'deterministic', endpoint: '', model: '', apiKey: '', timeoutMs: 5_000, dimensions: 8, batchSize: 8 },
-  reranker: { mode: 'deterministic', endpoint: '', model: '', apiKey: '', timeoutMs: 5_000 },
-  llm: { provider: 'deepseek', model: 'deepseek-chat', temperature: 0, maxTokens: 2048 },
-  write: { messageWindow: 10, maxCandidates: 8, minImportance: 3, contradictionTopK: 5, contradictionMinCos: 0.8 },
+const config = Config({
+  embedding: { mode: 'deterministic', dimensions: 8, batchSize: 8 },
+  write: { messageWindow: 10, maxInputTokens: 4096, maxCandidates: 8, minImportance: 3, contradictionTopK: 5, contradictionMinCos: 0.8 },
   retrieval: { l0TopK: 100, cslsTopK: 20, rerankTopK: 8, mmrTopK: 5, mmrLambda: 0.6, cslsK: 10, contextTurns: 3, coldCueBoost: 0.1, cueThreshold: 0.3, pprSeedK: 8, pprDamping: 0.5, pprWeight: 0.2 },
   tier: { hotThreshold: 8, coldThreshold: 2 },
-  score: { useGain: 0.5, suppressPenalty: 0.05, decayTauDays: 180, rejudgeEma: 0.5 },
-  sleep: { enabled: true, minNewMemories: 10, clusterCos: 0.75, clusterMinSize: 3, qaPairCount: 3, qaF1Threshold: 0.8, epiThreshold: 0.5, conWindow: 1000, conAttachSigma: 0.5, conNewNodeSigma: -1, conNewNodeMinImp: 7, attachGain: 0.5 },
-  section: { enabled: true, maxMemories: 5, header: 'memories:' },
-  tool: { enabled: true, maxResults: 5 },
-  intake: { session: { enabled: true, acceptSourceKinds: ['user'] } },
-  emotion: { workspaces: [], alpha: 0.15, tauHours: 4, disclose: false },
   graph: { synonymCos: 0.8, maxDegree: 8 },
-  inspire: { counterProbability: 0.25 },
-}
+})
 
 function makeRecord(over: Partial<MemoryRecord> = {}): MemoryRecord {
   const now = 1_000
@@ -63,27 +53,43 @@ class FakeStore implements MemoryStoreLike {
   /** 控制 similarNodes() 返回什么。 */
   nextNodeNeighbors: Array<{ id: string; cos: number; node: SemanticNode }> = []
 
-  validMemories(): readonly MemoryRecord[] { return [...this.records.values()] }
+  get(id: string) { return this.records.get(id) }
+  getNode(id: string) { return this.nodes.get(id) }
+  validMemories(): readonly MemoryRecord[] {
+    return [...this.records.values()].filter((r) => !r.flags.forgotten && r.time_meta.invalid_at === undefined)
+  }
+  validNodes(): readonly SemanticNode[] {
+    return [...this.nodes.values()].filter((n) => !n.forgotten && n.time_meta.invalid_at === undefined)
+  }
   similar(vector: readonly number[], _k: number): readonly { id: string; cos: number; record: MemoryRecord }[] {
     this.similarCalls++
     if (this.nextNeighbors.length > 0) return this.nextNeighbors
-    return [...this.records.values()]
+    return this.validMemories()
       .map((record) => ({ id: record.id, cos: cosine(vector, record.embedding), record }))
       .sort((a, b) => b.cos - a.cos)
   }
   similarNodes(vector: readonly number[], _k: number): readonly { id: string; cos: number; node: SemanticNode }[] {
     this.similarNodesCalls++
     if (this.nextNodeNeighbors.length > 0) return this.nextNodeNeighbors
-    return [...this.nodes.values()]
+    return this.validNodes()
       .map((node) => ({ id: node.id, cos: cosine(vector, node.embedding), node }))
       .sort((a, b) => b.cos - a.cos)
   }
-  async putRecord(record: MemoryRecord): Promise<void> { this.records.set(record.id, record) }
-  async softInvalidate(id: string, by: string, _at: number): Promise<void> { this.softInvalidations.push({ id, by }) }
-  async softInvalidateNode(id: string, by: string, _at: number): Promise<void> {
-    this.nodeInvalidations.push({ id, by })
-    const node = this.nodes.get(id)
-    if (node) this.nodes.set(id, { ...node, time_meta: { ...node.time_meta, invalid_at: 1 }, superseded_by: by })
+  async commitRecord(record: MemoryRecord, target?: { id: string; layer: 'episodic' | 'semantic' }): Promise<void> {
+    this.records.set(record.id, record)
+    if (!target) return
+    const { id } = target
+    const by = record.id
+    const invalid_at = record.time_meta.valid_at
+    if (target.layer === 'semantic') {
+      this.nodeInvalidations.push({ id, by })
+      const node = this.nodes.get(id)!
+      this.nodes.set(id, { ...node, time_meta: { ...node.time_meta, invalid_at }, superseded_by: by })
+    } else {
+      this.softInvalidations.push({ id, by })
+      const old = this.records.get(id)!
+      this.records.set(id, { ...old, time_meta: { ...old.time_meta, invalid_at }, flags: { ...old.flags, superseded_by: by } })
+    }
   }
   async refreshNeighborhood(id: string): Promise<{ r_m: number; red: number }> {
     this.refreshed.push(id)
@@ -134,9 +140,15 @@ const embedding: EmbeddingProvider = {
 
 const MESSAGES = [{ role: 'user' as const, text: '我把默认数据库从 MySQL 换成了 Postgres' }]
 
-function importances(score: number): string[] {
-  // 每个候选一次 M5 调用
-  return [`{"importance":${score},"valence":0,"arousal":0,"reasons":["decision"]}`]
+function importance(score: number): string {
+  return JSON.stringify({ importance: score, valence: 0, arousal: 0, reasons: ['decision'] })
+}
+
+function extraction(score: number, ...texts: string[]): string {
+  return JSON.stringify({
+    memories: texts.map((text) => ({ text, importance: score, valence: -0.3, arousal: 0.6, reasons: ['decision'] })),
+    turn_mood: { valence: 0, arousal: 0 },
+  })
 }
 
 describe('WritePipeline.add', () => {
@@ -144,12 +156,13 @@ describe('WritePipeline.add', () => {
     const text = '发布前须让值班同事确认'
     const origin = { session_id: 's1', turn: 4, seq: 17 }
     const store = new FakeStore()
-    const llm = new FakeLlm([...importances(2), JSON.stringify({ memories: [text] })])
+    const llm = new FakeLlm([importance(2), extraction(7, text)])
     const pipeline = new WritePipeline({ llm, embedding, store, config })
 
     const result = await pipeline.add(text, origin)
     expect(result.added).toBe(true)
     expect(store.records.get(result.id)).toMatchObject({ text, origin, imp: 2, S: 2 })
+    expect(store.get(result.id)?.origin?.source).toBe('add')
     expect(await pipeline.add(text, origin)).toEqual({ added: false, id: result.id })
     const outcome = await pipeline.processTurn('s1', 4, [{ role: 'user', text }])
     expect(outcome.written).toEqual([])
@@ -160,20 +173,157 @@ describe('WritePipeline.add', () => {
   it('近义陈述返回已有记忆 ID，不把判重误报为新增', async () => {
     const store = new FakeStore()
     store.records.set('db', makeRecord({ id: 'db', text: '生产环境用 PostgreSQL' }))
-    const llm = new FakeLlm([...importances(8), '{"index":0,"verdict":"duplicate"}'])
+    const llm = new FakeLlm([importance(8), '{"index":0,"verdict":"duplicate"}'])
     const pipeline = new WritePipeline({ llm, embedding, store, config })
     expect(await pipeline.add('生产库是 Postgres')).toEqual({ added: false, id: 'db' })
     expect(store.records.size).toBe(1)
   })
+
+  it('并发相同 add 只写一次；异常不会毒化等待中的写入', async () => {
+    const store = new FakeStore()
+    const llm = new FakeLlm([importance(5)])
+    const pipeline = new WritePipeline({ llm, embedding, store, config })
+    const failed = pipeline.add('password=do-not-store')
+    const first = pipeline.add('生产库是 Postgres')
+    const other = pipeline.add('生产库是 Postgres')
+    await expect(failed).rejects.toThrow()
+    const result = await first
+    expect(result.added).toBe(true)
+    expect(await other).toEqual({ added: false, id: result.id })
+    expect(store.records.size).toBe(1)
+    expect(llm.completions).toHaveLength(1)
+  })
+})
+
+describe('WritePipeline.update', () => {
+  it('明确替换目标、保留历史，其他近邻即使被判矛盾也不失效；同一版本只可替换一次', async () => {
+    const store = new FakeStore()
+    store.records.set('old', makeRecord({ id: 'old', text: '用户使用 MySQL' }))
+    store.records.set('other', makeRecord({ id: 'other', text: '业务团队使用 MySQL' }))
+    const llm = new FakeLlm([importance(2), '{"index":0,"verdict":"contradicts"}'])
+    const pipeline = new WritePipeline({ llm, embedding, store, config, now: () => 2000 })
+    const origin = { session_id: 's1', turn: 4, seq: 17 }
+    const [result, stale] = await Promise.all([
+      pipeline.update('old', '用户改用 Postgres', origin),
+      pipeline.update('old', '用户改用 SQLite', origin),
+    ])
+    expect(result.updated).toBe(true)
+    expect(stale.updated).toBe(false)
+    expect(store.get('old')).toMatchObject({
+      text: '用户使用 MySQL', time_meta: { invalid_at: 2000 }, flags: { superseded_by: result.id },
+    })
+    expect(store.get('other')!.time_meta.invalid_at).toBeUndefined()
+    expect(store.get(result.id!)).toMatchObject({
+      text: '用户改用 Postgres', imp: 2, origin: { ...origin, source: 'update' },
+      links: [{ kind: 'supersedes', target: 'old' }],
+    })
+    expect(llm.completions).toHaveLength(2)
+    expect(llm.completions[1]!.user).not.toContain('用户使用 MySQL')
+  })
+
+  it('修订有效语义节点为新记录，刷新失败仍返回已提交的 id', async () => {
+    const store = new FakeStore()
+    store.nodes.set('gist', makeNode({ id: 'gist' }))
+    store.refreshNeighborhood = async () => { throw new Error('sensitive database error') }
+    const logs: string[] = []
+    const pipeline = new WritePipeline({
+      llm: new FakeLlm([importance(7)]), embedding, store, config, now: () => 3000, log: (m) => logs.push(m),
+    })
+    const result = await pipeline.update('gist', '不同的摘要')
+    expect(result.updated).toBe(true)
+    expect(store.getNode('gist')).toMatchObject({ time_meta: { invalid_at: 3000 }, superseded_by: result.id })
+    expect(store.get(result.id!)?.links).toEqual([{ kind: 'supersedes', target: 'gist' }])
+    expect(logs).toHaveLength(1)
+    expect(logs[0]).not.toContain('sensitive')
+  })
+
+  it('不存在、失效、已遗忘或压缩的目标不可修订；空白、敏感或完全重复的内容不送模型', async () => {
+    const store = new FakeStore()
+    const inactive = { created_at: 1, valid_at: 1, invalid_at: 2 }
+    store.records.set('old', makeRecord({ id: 'old', time_meta: inactive }))
+    store.records.set('gone', makeRecord({ id: 'gone', flags: { forgotten: true } }))
+    store.records.set('member', makeRecord({ id: 'member', flags: { compressed_into: 'gist' } }))
+    store.nodes.set('expired', makeNode({ id: 'expired', time_meta: inactive }))
+    store.nodes.set('forgotten', makeNode({ id: 'forgotten', forgotten: true }))
+    store.nodes.set('gist', makeNode({ id: 'gist', gist: 'current gist' }))
+    store.records.set('current', makeRecord({ id: 'current', text: 'current text' }))
+    const llm = new FakeLlm([])
+    const pipeline = new WritePipeline({ llm, embedding, store, config })
+    for (const id of ['missing', 'old', 'gone', 'member', 'expired', 'forgotten']) {
+      expect(await pipeline.update(id, 'new')).toMatchObject({ updated: false, error: expect.any(String) })
+    }
+    for (const text of [' ', 'token=do-not-store', '[REDACTED]', ' current text ', 'current gist']) {
+      expect(await pipeline.update('current', text)).toMatchObject({ updated: false, error: expect.any(String) })
+    }
+    expect(llm.completions).toEqual([])
+    expect(store.softInvalidations).toEqual([])
+    expect(store.nodeInvalidations).toEqual([])
+  })
+
+  it('近义重复和提交失败不使目标失效，失败不泄露异常原文', async () => {
+    const store = new FakeStore()
+    store.records.set('old', makeRecord({ id: 'old' }))
+    store.nodes.set('other', makeNode({ id: 'other', gist: '用户偏好 Postgres' }))
+    const llm = new FakeLlm([
+      importance(7), '{"index":0,"verdict":"duplicate"}',
+      importance(7), '{"index":0,"verdict":"unrelated"}',
+    ])
+    const pipeline = new WritePipeline({ llm, embedding, store, config })
+    expect(await pipeline.update('old', '用户喜欢 Postgres')).toMatchObject({ updated: false, id: 'other' })
+    store.commitRecord = async () => { throw new Error('private info') }
+    const failed = await pipeline.update('old', '用户喜欢 SQLite')
+    expect(failed.updated).toBe(false)
+    expect(failed.error).not.toContain('private info')
+    expect(store.validMemories().map((r) => r.id)).toEqual(['old'])
+    expect(store.refreshed).toEqual([])
+  })
 })
 
 describe('WritePipeline.processTurn', () => {
-  it('全流程：抽取→M5→（无矛盾）→入库→刷新邻域；S=imp、tier 正确', async () => {
+  it('省去已处理内容和空确认，保留其他补漏；遗忘和更正的旧文不送模型也不重新写入', async () => {
+    const handled = '默认数据库为 Postgres'
+    const forgotten = '默认数据库为 MySQL'
+    const extra = '发布前必须通知运维'
     const store = new FakeStore()
-    const llm = new FakeLlm([
-      '{"memories": ["用户把默认数据库从 MySQL 迁移到 Postgres"], "turn_mood": {"valence": 0, "arousal": 0}}', // 抽取
-      ...importances(9), // M5 → hot
-    ])
+    const llm = new FakeLlm([extraction(8, handled, forgotten, extra)])
+    const pipeline = new WritePipeline({ llm, embedding, store, config })
+    const empty = await pipeline.processTurn('s1', 1, [
+      { role: 'user', text: `请记住：${handled}。` },
+      { role: 'assistant', text: '已保存。' },
+    ], undefined, [handled])
+    expect(empty.written).toEqual([])
+    expect(llm.completions).toEqual([])
+    const outcome = await pipeline.processTurn('s1', 2, [
+      { role: 'user', text: `${handled}。${forgotten}。${extra}。` },
+    ], undefined, [handled, forgotten], [forgotten])
+    expect(llm.completions).toHaveLength(1)
+    const prompt = llm.completions[0]!.user
+    expect(prompt).not.toContain(forgotten)
+    expect(prompt.split('USER:')[0]).toContain(handled)
+    expect(prompt.split('USER:')[1]).not.toContain(handled)
+    expect(prompt.split('USER:')[1]).toContain(extra)
+    expect(outcome.written.map((record) => record.text)).toEqual([extra])
+  })
+
+  it('自动提取不补调单条 M5；不合格和敏感内容不会被嵌入', async () => {
+    const llm = new FakeLlm([JSON.stringify({ memories: [
+      '未判分', { text: '无分数' }, { text: '密钥=private', importance: 9 },
+      { text: '非重要', importance: 1 }, { text: '正常内容', importance: 8 },
+    ] })])
+    const batches: (readonly string[])[] = []
+    const pipeline = new WritePipeline({
+      llm, store: new FakeStore(), config,
+      embedding: { ...embedding, async embed(texts) { batches.push(texts); return embedding.embed(texts) } },
+    })
+    const outcome = await pipeline.processTurn('s1', 3, MESSAGES)
+    expect(outcome.written).toHaveLength(1)
+    expect(batches).toEqual([['正常内容']])
+    expect(llm.completions).toHaveLength(1)
+  })
+
+  it('抽取同时判分，单次调用完成无近邻写入，S=imp、tier 正确', async () => {
+    const store = new FakeStore()
+    const llm = new FakeLlm([extraction(9, '用户把默认数据库从 MySQL 迁移到 Postgres')])
     const pipeline = new WritePipeline({ llm, embedding, store, config, now: () => 1234 })
     const outcome = await pipeline.processTurn('s1', 3, MESSAGES)
 
@@ -184,15 +334,19 @@ describe('WritePipeline.processTurn', () => {
     expect(record.tier).toBe('hot')
     expect(record.imp).toBe(9)
     expect(record.time_meta.valid_at).toBe(1234)
-    expect(record.origin).toEqual({ session_id: 's1', turn: 3, seq: 0 })
+    expect(record.origin).toEqual({ session_id: 's1', turn: 3, seq: 0, source: 'turn' })
+    expect(record.valence).toBe(-0.3)
+    expect(record.arousal).toBe(0.6)
+    expect(llm.completions).toHaveLength(1)
     expect(store.refreshed).toEqual([record.id])
     expect(store.records.get(record.id)!.r_m).toBeCloseTo(0.42)
   })
 
   it('M5 低分候选被丢弃不入库', async () => {
     const store = new FakeStore()
-    const llm = new FakeLlm(['{"memories": ["闲聊一句话"], "turn_mood": {"valence": 0, "arousal": 0}}', ...importances(2)])
-    const pipeline = new WritePipeline({ llm, embedding, store, config })
+    const llm = new FakeLlm([extraction(2, '闲聊一句话')])
+    const noEmbed = { ...embedding, embed: async () => { throw new Error('low scores must not be embedded') } }
+    const pipeline = new WritePipeline({ llm, embedding: noEmbed, store, config })
     const outcome = await pipeline.processTurn('s1', 1, MESSAGES)
     expect(outcome.written).toEqual([])
     expect(outcome.dropped).toBe(1)
@@ -201,14 +355,13 @@ describe('WritePipeline.processTurn', () => {
     expect(store.similarCalls).toBe(0)
   })
 
-  it('contradicts：softInvalidate 先于 putRecord，新记录带 supersedes 链接', async () => {
+  it('contradicts：提交新记录时同时替换旧版本，新记录带 supersedes 链接', async () => {
     const store = new FakeStore()
     const existing = makeRecord({ id: 'old-1', text: '用户默认数据库是 MySQL' })
     store.records.set('old-1', existing)
     store.nextNeighbors = [{ id: 'old-1', cos: 0.93, record: existing }]
     const llm = new FakeLlm([
-      '{"memories": ["用户把默认数据库从 MySQL 换成了 Postgres"], "turn_mood": {"valence": 0, "arousal": 0}}',
-      ...importances(7),
+      extraction(7, '用户把默认数据库从 MySQL 换成了 Postgres'),
       '{"index":0,"verdict":"contradicts"}',
     ])
     const pipeline = new WritePipeline({ llm, embedding, store, config, now: () => 2000 })
@@ -223,7 +376,7 @@ describe('WritePipeline.processTurn', () => {
     const store = new FakeStore()
     const existing = makeRecord({ id: 'old-2', text: '用户在维护数据库迁移工具' })
     store.nextNeighbors = [{ id: 'old-2', cos: 0.85, record: existing }]
-    const llm = new FakeLlm(['{"memories": ["用户为迁移工具写了回滚脚本"], "turn_mood": {"valence": 0, "arousal": 0}}', ...importances(6), '{"index":0,"verdict":"complements"}'])
+    const llm = new FakeLlm([extraction(6, '用户为迁移工具写了回滚脚本'), '{"index":0,"verdict":"complements"}'])
     const pipeline = new WritePipeline({ llm, embedding, store, config })
     const outcome = await pipeline.processTurn('s1', 1, MESSAGES)
     expect(outcome.written[0]!.links).toEqual([{ kind: 'complements', target: 'old-2' }])
@@ -234,7 +387,7 @@ describe('WritePipeline.processTurn', () => {
     const store = new FakeStore()
     const existing = makeRecord({ id: 'old-3', text: '用户用 Postgres' })
     store.nextNeighbors = [{ id: 'old-3', cos: 0.99, record: existing }]
-    const llm = new FakeLlm(['{"memories": ["用户用 Postgres"], "turn_mood": {"valence": 0, "arousal": 0}}', ...importances(6), '{"index":0,"verdict":"duplicate"}'])
+    const llm = new FakeLlm([extraction(6, '用户用 Postgres'), '{"index":0,"verdict":"duplicate"}'])
     const pipeline = new WritePipeline({ llm, embedding, store, config })
     const outcome = await pipeline.processTurn('s1', 1, MESSAGES)
     expect(outcome.written).toEqual([])
@@ -245,7 +398,7 @@ describe('WritePipeline.processTurn', () => {
   it('与库中已有文本完全相同的候选走 NOOP（不消耗 M5 调用）', async () => {
     const store = new FakeStore()
     store.records.set('old-4', makeRecord({ id: 'old-4', text: '已存在的记忆文本' }))
-    const llm = new FakeLlm(['{"memories": ["已存在的记忆文本"], "turn_mood": {"valence": 0, "arousal": 0}}']) // 只有抽取一次调用
+    const llm = new FakeLlm([extraction(6, '已存在的记忆文本')])
     const pipeline = new WritePipeline({ llm, embedding, store, config })
     const outcome = await pipeline.processTurn('s1', 1, [{ role: 'user', text: '随便' }])
     // P3-1：turnMood 透传与记忆写入无关——无候选幸存时也携带本轮情绪观测
@@ -260,33 +413,35 @@ describe('WritePipeline.processTurn', () => {
     const store = new FakeStore()
     const existing = makeRecord({ id: 'far-1', text: '无关记忆' })
     store.nextNeighbors = [{ id: 'far-1', cos: 0.5, record: existing }]
-    const llm = new FakeLlm(['{"memories": ["候选"], "turn_mood": {"valence": 0, "arousal": 0}}', ...importances(6)]) // 无第三次调用
+    const llm = new FakeLlm([extraction(6, '候选')])
     const pipeline = new WritePipeline({ llm, embedding, store, config })
     const outcome = await pipeline.processTurn('s1', 1, MESSAGES)
     expect(outcome.written.length).toBe(1)
-    expect(llm.completions.length).toBe(2)
+    expect(llm.completions.length).toBe(1)
   })
 
   it('单候选失败不中断整轮：其余候选入库', async () => {
     const store = new FakeStore()
-    const llm = new FakeLlm([
-      '{"memories": ["候选甲", "候选乙"], "turn_mood": {"valence": 0, "arousal": 0}}',
-      '坏掉的回复', // 甲的 M5 第一次失败
-      '还是坏的', // 甲的 M5 重试失败 → 甲 dropped
-      ...importances(7), // 乙的 M5
-    ])
+    const commit = store.commitRecord.bind(store)
+    store.commitRecord = async (record, target) => {
+      if (record.text === '候选甲') throw new Error('敏感错误详情')
+      return commit(record, target)
+    }
+    const llm = new FakeLlm([extraction(7, '候选甲', '候选乙')])
     const logs: string[] = []
     const pipeline = new WritePipeline({ llm, embedding, store, config, log: (m) => logs.push(m) })
     const outcome = await pipeline.processTurn('s1', 1, MESSAGES)
     expect(outcome.written.length).toBe(1)
     expect(outcome.dropped).toBe(1)
     expect(logs.length).toBe(1)
+    expect(logs[0]).not.toMatch(/候选甲|敏感错误详情/)
+    expect(outcome.written[0]!.text).toBe('候选乙')
   })
 
   it('signal 传播到 LLM 调用', async () => {
     const store = new FakeStore()
     const controller = new AbortController()
-    const llm = new FakeLlm(['{"memories": ["候选"], "turn_mood": {"valence": 0, "arousal": 0}}'])
+    const llm = new FakeLlm([extraction(5, '候选')])
     const pipeline = new WritePipeline({ llm, embedding, store, config })
     await pipeline.processTurn('s1', 1, MESSAGES, controller.signal)
     expect(llm.completions[0]!.signal).toBe(controller.signal)
@@ -294,7 +449,7 @@ describe('WritePipeline.processTurn', () => {
 
   it('messageWindow 截断：抽取只看到窗口内消息', async () => {
     const store = new FakeStore()
-    const llm = new FakeLlm(['{"memories": ["候选"], "turn_mood": {"valence": 0, "arousal": 0}}', ...importances(5)])
+    const llm = new FakeLlm([extraction(5, '候选')])
     const pipeline = new WritePipeline({ llm, embedding, store, config: { ...config, write: { ...config.write, messageWindow: 2 } } })
     const longHistory = [
       { role: 'user' as const, text: 'msg1' }, { role: 'assistant' as const, text: 'msg2' },
@@ -320,7 +475,7 @@ describe('WritePipeline.processTurn', () => {
         })
       },
     }
-    const llm = new FakeLlm(['{"memories": ["候选甲", "候选乙"], "turn_mood": {"valence": 0, "arousal": 0}}', ...importances(7)])
+    const llm = new FakeLlm([extraction(7, '候选甲', '候选乙')])
     const pipeline = new WritePipeline({ llm, embedding: gappy, store, config })
     const outcome = await pipeline.processTurn('s1', 1, MESSAGES)
     expect(outcome.written.length).toBe(1)
@@ -338,8 +493,7 @@ describe('WritePipeline.processTurn', () => {
         return texts.map(() => new Array<number>(8).fill(0))
       },
     }
-    // 抽取后队列耗尽：甲的 M5 两次调用均抛 → completeJson 抛 → catch 分支按 aborted 上抛
-    const llm = new FakeLlm(['{"memories": ["候选甲", "候选乙"], "turn_mood": {"valence": 0, "arousal": 0}}'])
+    const llm = new FakeLlm([extraction(7, '候选甲', '候选乙')])
     const pipeline = new WritePipeline({ llm, embedding: abortingEmbed, store, config })
     await expect(pipeline.processTurn('s1', 1, MESSAGES, controller.signal)).rejects.toThrow()
     expect(store.records.size).toBe(0)
@@ -359,14 +513,13 @@ describe('WritePipeline.processTurn', () => {
       },
     }
     const llm = new FakeLlm([
-      '{"memories": ["用户使用 Postgres", "用户使用 Postgres 作为主数据库"], "turn_mood": {"valence": 0, "arousal": 0}}',
-      ...importances(7), // 甲 M5（此时库空，无矛盾调用）
-      ...importances(7), // 乙 M5
+      extraction(7, '用户使用 Postgres', '用户使用 Postgres 作为主数据库'),
       '{"index":0,"verdict":"duplicate"}', // 乙对甲（同轮先入库）判定为重复
     ])
     const pipeline = new WritePipeline({ llm, embedding: clustered, store, config })
     const outcome = await pipeline.processTurn('s1', 1, MESSAGES)
     expect(outcome.written.length).toBe(1)
+    expect(llm.completions).toHaveLength(2)
     expect(outcome.dropped).toBe(1)
     expect(store.records.size).toBe(1)
   })
@@ -378,8 +531,7 @@ describe('WritePipeline.processTurn 矛盾判定完整版（§2.5，P2）', () =
     const existing = makeRecord({ id: 'old-1', text: '用户 2024 年默认数据库是 MySQL' })
     store.nextNeighbors = [{ id: 'old-1', cos: 0.93, record: existing }]
     const llm = new FakeLlm([
-      '{"memories": ["用户现在默认数据库是 PostgreSQL"], "turn_mood": {"valence": 0, "arousal": 0}}',
-      ...importances(7),
+      extraction(7, '用户现在默认数据库是 PostgreSQL'),
       '{"index":0,"verdict":"contradicts","temporal":"disjoint"}',
     ])
     const pipeline = new WritePipeline({ llm, embedding, store, config, now: () => 2000 })
@@ -395,10 +547,10 @@ describe('WritePipeline.processTurn 矛盾判定完整版（§2.5，P2）', () =
   it('contradicts + temporal 缺省：按 overlapping 处理（P0 语义保持），软失效旧记录', async () => {
     const store = new FakeStore()
     const existing = makeRecord({ id: 'old-1', text: '用户默认数据库是 MySQL' })
+    store.records.set(existing.id, existing)
     store.nextNeighbors = [{ id: 'old-1', cos: 0.93, record: existing }]
     const llm = new FakeLlm([
-      '{"memories": ["用户把默认数据库换成了 PostgreSQL"], "turn_mood": {"valence": 0, "arousal": 0}}',
-      ...importances(7),
+      extraction(7, '用户把默认数据库换成了 PostgreSQL'),
       '{"index":0,"verdict":"contradicts"}', // 无 temporal 字段
     ])
     const pipeline = new WritePipeline({ llm, embedding, store, config })
@@ -412,8 +564,7 @@ describe('WritePipeline.processTurn 矛盾判定完整版（§2.5，P2）', () =
     store.nodes.set('node-1', node)
     store.nextNodeNeighbors = [{ id: 'node-1', cos: 0.95, node }]
     const llm = new FakeLlm([
-      '{"memories": ["用户已把生产数据库迁移到 MySQL"], "turn_mood": {"valence": 0, "arousal": 0}}',
-      ...importances(8),
+      extraction(8, '用户已把生产数据库迁移到 MySQL'),
       '{"index":0,"verdict":"contradicts","temporal":"overlapping"}',
     ])
     const pipeline = new WritePipeline({ llm, embedding, store, config, now: () => 3000 })
@@ -423,8 +574,7 @@ describe('WritePipeline.processTurn 矛盾判定完整版（§2.5，P2）', () =
     expect(store.softInvalidations).toEqual([]) // 记录侧不动
     expect(outcome.superseded).toEqual([{ id: 'node-1', by: outcome.written[0]!.id }])
     expect(outcome.written[0]!.links).toEqual([{ kind: 'supersedes', target: 'node-1' }])
-    // 节点退出检索宇宙（FakeStore.softInvalidateNode 已置 invalid_at）
-    expect(store.nodes.get('node-1')!.time_meta.invalid_at).toBe(1)
+    expect(store.nodes.get('node-1')!.time_meta.invalid_at).toBe(3000)
   })
 
   it('近邻送判顺序：记录在前、节点在后（index 跨表寻址确定性）', async () => {
@@ -434,13 +584,12 @@ describe('WritePipeline.processTurn 矛盾判定完整版（§2.5，P2）', () =
     store.nextNeighbors = [{ id: 'rec-1', cos: 0.9, record: existing }]
     store.nextNodeNeighbors = [{ id: 'node-1', cos: 0.95, node }]
     const llm = new FakeLlm([
-      '{"memories": ["用户为迁移工具补了数据校验"], "turn_mood": {"valence": 0, "arousal": 0}}',
-      ...importances(6),
+      extraction(6, '用户为迁移工具补了数据校验'),
       '{"index":1,"verdict":"complements"}', // index=1 → 第二项 = 节点
     ])
     const pipeline = new WritePipeline({ llm, embedding, store, config })
     const outcome = await pipeline.processTurn('s1', 1, MESSAGES)
-    const listing = llm.completions[2]!.user // 第三次调用 = 矛盾判定
+    const listing = llm.completions[1]!.user
     expect(listing.split('EXISTING memories:')[1]!.startsWith('\n0. 用户在维护数据库迁移工具')).toBe(true)
     expect(listing).toContain('1. 用户重视数据完整性')
     // P3-2：主判定目标建 complements 边；另一近邻 rec-1（cos 0.9 ≥ synonymCos 0.8）顺带建同义 related 边
@@ -455,10 +604,10 @@ describe('WritePipeline.processTurn 矛盾判定完整版（§2.5，P2）', () =
     const node = makeNode({ id: 'node-1', gist: '无关节点' })
     store.nextNodeNeighbors = [{ id: 'node-1', cos: 0.5, node }]
     store.nextNeighbors = []
-    const llm = new FakeLlm(['{"memories": ["候选"], "turn_mood": {"valence": 0, "arousal": 0}}', ...importances(6)]) // 无第三次调用
+    const llm = new FakeLlm([extraction(6, '候选')])
     const pipeline = new WritePipeline({ llm, embedding, store, config })
     const outcome = await pipeline.processTurn('s1', 1, MESSAGES)
     expect(outcome.written.length).toBe(1)
-    expect(llm.completions.length).toBe(2)
+    expect(llm.completions.length).toBe(1)
   })
 })

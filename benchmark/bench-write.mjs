@@ -2,9 +2,9 @@
  * Benchmark C · 写入管线每轮成本（WritePipeline.processTurn）：
  *
  * 真实 WritePipeline（生产代码）+ deterministic 嵌入 + LLM 替身（零网络延迟，
- * 应答合法 JSON），隔离出**插件侧每轮开销**：候选去重、批量嵌入、M5 判分、
+ * 应答合法 JSON），隔离出**插件侧每轮开销**：抽取含 M5 判分、候选去重、批量嵌入、
  * 矛盾近邻扫描（O(N) similar）、落库、邻域统计回写（O(N)）。
- * 生产中每轮还有 1+c 次 LLM 调用与 1 次批量嵌入的网络成本（README 给出量级）。
+ * 生产中每轮还有 1 次抽取、至多 c 次矛盾判定与 1 次批量嵌入的网络成本。
  *
  * 变体：候选数 c ∈ {4, 8}；矛盾判定 contradicts（触发软失效写）vs unrelated；
  * sqlite 介质（持久化份额）。
@@ -104,7 +104,8 @@ async function runVariant(label, { n, candidates, verdict, medium, configOverrid
     await mediumObj.remove()
   }
   results.runs.push(row)
-  log(`${label} N=${int(n)} c=${candidates} ${verdict}/${medium}: ${f1(stats.mean)}ms/轮（p95 ${f1(stats.p95)}）LLM 调用/轮 = ${1 + llm.calls.importance / TURNS + llm.calls.contradiction / TURNS}`)
+  const calls = llm.calls.extract + llm.calls.importance + llm.calls.contradiction
+  log(`${label} N=${int(n)} c=${candidates} ${verdict}/${medium}: ${f1(stats.mean)}ms/轮（p95 ${f1(stats.p95)}）LLM 调用/轮 = ${calls / TURNS}`)
   return row
 }
 

@@ -13,9 +13,11 @@ import {
 } from '../src/judges.js'
 import type { InternalLlm, SupersessionVerdict } from '../src/types.js'
 import type { WriteConfig } from '../src/config.js'
+import { estimateTokens } from '../src/tokens.js'
 
 const writeConfig: WriteConfig = {
   messageWindow: 10,
+  maxInputTokens: 4096,
   maxCandidates: 4,
   minImportance: 3,
   contradictionTopK: 5,
@@ -54,6 +56,8 @@ describe('parseJsonLoose', () => {
 
   it('无 JSON 时抛错', () => {
     expect(() => parseJsonLoose('完全不是 JSON')).toThrow()
+    expect(() => parseJsonLoose('private content')).not.toThrow(/private content/)
+    expect(() => parseJsonLoose('{"private content": invalid}')).not.toThrow(/private content/)
   })
 })
 
@@ -64,24 +68,65 @@ describe('extractCandidates', () => {
     expect(llm.calls.length).toBe(0)
   })
 
-  it('解析 memories 数组并截断到 maxCandidates；非字符串与重复项被过滤；turn_mood 夹取', async () => {
-    const llm = new FakeLlm(['```json\n{"memories": ["m1", 42, "m1", "m2", "m3", "m4"], "turn_mood": {"valence": -2, "arousal": 5}}\n```'])
+  it('只接受带数值评分的候选，去重、截断、夹取评分和 turn_mood', async () => {
+    const memories = [
+      'legacy', 42, null, { text: 'missing' }, { text: 'invalid', importance: '7' },
+      { text: ' m1 ', importance: 12, valence: -5, arousal: 3, reasons: ['decision', 'bogus', 'decision'] },
+      { text: 'm1', importance: 2 }, { text: 'm2', importance: 6 }, { text: 'm3', importance: 7 },
+      { text: 'm4', importance: 5 }, { text: 'm5', importance: 8 },
+    ]
+    const llm = new FakeLlm([JSON.stringify({ memories, turn_mood: { valence: -2, arousal: 5 } })])
     const out = await extractCandidates(llm, [{ role: 'user', text: 'hi' }], writeConfig)
-    expect(out.candidates).toEqual(['m1', 'm2', 'm3', 'm4'])
+    expect(out.candidates.map((m) => m.text)).toEqual(['m1', 'm2', 'm3', 'm4'])
+    expect(out.candidates[0]).toEqual({ text: 'm1', importance: 10, valence: -1, arousal: 1, reasons: ['decision'] })
+    expect(llm.calls[0]!.system).toContain('brushing')
+    expect(llm.calls).toHaveLength(1)
     expect(out.turnMood).toEqual({ valence: -1, arousal: 1 }) // 夹取到 [-1,1]/[0,1]
   })
 
   it('turn_mood 缺失/非法按无观测处理（宽容，不触发重试）', async () => {
-    const missing = new FakeLlm(['{"memories": ["m1"]}'])
+    const missing = new FakeLlm(['{"memories": [{"text":"m1","importance":6}]}'])
     const out1 = await extractCandidates(missing, [{ role: 'user', text: 'hi' }], writeConfig)
-    expect(out1.candidates).toEqual(['m1'])
+    expect(out1.candidates.map((m) => m.text)).toEqual(['m1'])
     expect(out1.turnMood).toBeUndefined()
 
-    const invalid = new FakeLlm(['{"memories": ["m1"], "turn_mood": {"valence": "sad", "arousal": 0.5}}'])
+    const invalid = new FakeLlm(['{"memories": [{"text":"m1","importance":6}], "turn_mood": {"valence": "sad", "arousal": 0.5}}'])
     const out2 = await extractCandidates(invalid, [{ role: 'user', text: 'hi' }], writeConfig)
-    expect(out2.candidates).toEqual(['m1'])
+    expect(out2.candidates.map((m) => m.text)).toEqual(['m1'])
     expect(out2.turnMood).toBeUndefined()
     expect(invalid.calls.length).toBe(1) // 未重试
+  })
+
+  it('预算包括角色、长消息和已处理提醒；尾窗之外仍保留用户目标', async () => {
+    const llm = new FakeLlm(['{"memories":[]}'])
+    const maxInputTokens = 96
+    await extractCandidates(llm, [
+      { role: 'user', text: '迁移目标' + '详细说明'.repeat(500) },
+      { role: 'assistant', text: '中间过程' },
+      { role: 'assistant', text: '最终决定' + '更多内容'.repeat(500) },
+    ], { ...writeConfig, messageWindow: 2, maxInputTokens }, undefined, ['已知事实'.repeat(500)])
+    const prompt = llm.calls[0]!.user
+    expect(estimateTokens(prompt)).toBeLessThanOrEqual(maxInputTokens)
+    expect(prompt).toContain('ALREADY HANDLED')
+    expect(prompt).toContain('已知事实')
+    expect(prompt).toContain('USER: 迁移目标')
+    expect(prompt).not.toContain('中间过程')
+    expect(prompt).toContain('ASSISTANT: 最终决定')
+  })
+
+  it('敏感信息在截断前去除；拒绝敏感及脱敏占位符候选，不挤占有效名额', async () => {
+    const secret = 'sk-abcdefghijklmnop'
+    const llm = new FakeLlm([JSON.stringify({
+      memories: [
+        { text: secret, importance: 9 }, { text: '使用 [REDACTED]', importance: 9 },
+        { text: '用户维护服务', importance: 7 },
+      ],
+    })])
+    const out = await extractCandidates(llm, [{ role: 'user', text: `用户维护服务 ${secret}` }],
+      { ...writeConfig, maxCandidates: 1, maxInputTokens: 48 }, undefined, [`password=${secret}`])
+    expect(llm.calls[0]!.user).not.toContain('sk-abc')
+    expect(llm.calls[0]!.user).toContain('[REDACTED]')
+    expect(out.candidates.map((m) => m.text)).toEqual(['用户维护服务'])
   })
 
   it('解析失败重试一次，仍失败抛错', async () => {
@@ -126,6 +171,13 @@ describe('judgeContradiction', () => {
     const llm = new FakeLlm([])
     expect(await judgeContradiction(llm, 'c', [])).toBeNull()
     expect(llm.calls.length).toBe(0)
+  })
+
+  it('历史记忆近邻与待判定陈述都先脱敏', async () => {
+    const llm = new FakeLlm(['{"index":0,"verdict":"unrelated"}'])
+    await judgeContradiction(llm, 'password=private-value', [{ id: 'm1', text: 'Bearer old-key' }])
+    expect(llm.calls[0]!.user).not.toMatch(/private-value|old-key/)
+    expect(llm.calls[0]!.user.match(/\[REDACTED\]/g)).toHaveLength(2)
   })
 
   it('unrelated / 越界 index / 非法 verdict 返回 null', async () => {

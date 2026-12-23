@@ -8,25 +8,15 @@ import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import { createMemoryClearTool, createMemoryInspireTool, createMemorySearchTool, formatMemories, parseAt } from '../src/tool.js'
 import type { MemoryRetriever } from '../src/retrieval.js'
 import type { InspireItem, MoodState, RetrievalResult } from '../src/types.js'
-import type { Config } from '../src/config.js'
+import { Config } from '../src/config.js'
 
-const config: Config = {
-  storage: { backend: 'json', unit: 'dsh_mem', version: 1, workspaceScope: false },
-  embedding: { mode: 'deterministic', endpoint: '', model: '', apiKey: '', timeoutMs: 5_000, dimensions: 8, batchSize: 8 },
-  reranker: { mode: 'deterministic', endpoint: '', model: '', apiKey: '', timeoutMs: 5_000 },
-  llm: { provider: 'deepseek', model: 'deepseek-chat', temperature: 0, maxTokens: 2048 },
-  write: { messageWindow: 10, maxCandidates: 8, minImportance: 3, contradictionTopK: 5, contradictionMinCos: 0.8 },
-  retrieval: { l0TopK: 100, cslsTopK: 20, rerankTopK: 8, mmrTopK: 5, mmrLambda: 0.6, cslsK: 10, contextTurns: 3, coldCueBoost: 0.1, cueThreshold: 0.3, pprSeedK: 8, pprDamping: 0.5, pprWeight: 0.2 },
-  tier: { hotThreshold: 8, coldThreshold: 2 },
-  score: { useGain: 0.5, suppressPenalty: 0.05, decayTauDays: 180, rejudgeEma: 0.5 },
-  sleep: { enabled: true, minNewMemories: 10, clusterCos: 0.75, clusterMinSize: 3, qaPairCount: 3, qaF1Threshold: 0.8, epiThreshold: 0.5, conWindow: 1000, conAttachSigma: 0.5, conNewNodeSigma: -1, conNewNodeMinImp: 7, attachGain: 0.5 },
+const config = Config({
+  embedding: { mode: 'deterministic', dimensions: 8, batchSize: 8 },
+  reranker: { mode: 'deterministic' },
   section: { enabled: true, maxMemories: 5, header: 'memories:' },
   tool: { enabled: true, maxResults: 5, clear: false },
-  intake: { session: { enabled: true, acceptSourceKinds: ['user'] } },
-  emotion: { workspaces: [], alpha: 0.15, tauHours: 4, disclose: false },
-  graph: { synonymCos: 0.8, maxDegree: 8 },
   inspire: { counterProbability: 0.25 },
-}
+})
 
 /** 检索器替身：记录调用参数并回放固定结果。 */
 function makeRetriever(result: RetrievalResult) {
@@ -145,7 +135,18 @@ describe('render / formatMemories（规范值纯投影）', () => {
 
 describe('formatMemories（section 渲染）', () => {
   it('空结果返回空串（不注入 section）', () => {
-    expect(formatMemories(emptyResult(), 5, 'memories:')).toBe('')
+    expect(formatMemories(emptyResult(), config.section).text).toBe('')
+  })
+
+  it('预算不足时跳过整条超长记忆，只返回可展示的记账对象', () => {
+    const item = (id: string, text: string) => ({
+      id, cos: 1, item: { id, text, embedding: [1], r_m: 0, tier: 'warm' as const, createdAt: 1, layer: 'episodic' as const },
+    })
+    const short = item('short', '用中文')
+    const result = { ...emptyResult(), top: [item('long', '超长'.repeat(200)), short] }
+    const shown = formatMemories(result, { ...config.section, maxTokens: 16 }, '心境'.repeat(50))
+    expect(shown.top).toEqual([short])
+    expect(shown.text).toBe('memories:\n- 用中文')
   })
 })
 

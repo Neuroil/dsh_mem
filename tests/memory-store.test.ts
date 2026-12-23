@@ -4,29 +4,16 @@
  */
 import { describe, expect, it, vi } from 'vitest'
 import { MemoryStore, memoryUnitDescriptor, tierOf } from '../src/memory-store.js'
-import type { Config } from '../src/config.js'
+import { Config } from '../src/config.js'
 import type { MemoryRecord, Neighbor, SemanticNode, VectorIndex } from '../src/types.js'
 import type { KvUnit, KvUnitDescriptor } from '@deepseek-ai/dsh-storage'
 
 // ---------------------------------------------------------------- 测试基建
 
-/** 完整 Config 字面量（阈值等与断言耦合的字段显式写出）。 */
-const testConfig = (): Config => ({
+const testConfig = (): Config => Config({
   storage: { backend: 'json', unit: 'dsh_mem_test', version: 7, workspaceScope: false },
-  embedding: { mode: 'deterministic', endpoint: '', model: '', apiKey: '', timeoutMs: 1000, dimensions: 2, batchSize: 1 },
-  reranker: { mode: 'deterministic', endpoint: '', model: '', apiKey: '', timeoutMs: 1000 },
-  llm: { provider: 'deepseek', model: 'deepseek-chat', temperature: 0, maxTokens: 512 },
-  write: { messageWindow: 10, maxCandidates: 8, minImportance: 3, contradictionTopK: 5, contradictionMinCos: 0.8 },
-  retrieval: { l0TopK: 100, cslsTopK: 20, rerankTopK: 8, mmrTopK: 5, mmrLambda: 0.6, cslsK: 10, contextTurns: 3, coldCueBoost: 0.1, cueThreshold: 0.3, pprSeedK: 8, pprDamping: 0.5, pprWeight: 0.2 },
+  embedding: { mode: 'deterministic', dimensions: 2, batchSize: 1 },
   tier: { hotThreshold: 8, coldThreshold: 2 },
-  score: { useGain: 0.5, suppressPenalty: 0.05, decayTauDays: 180, rejudgeEma: 0.5 },
-  sleep: { enabled: true, minNewMemories: 10, clusterCos: 0.75, clusterMinSize: 3, qaPairCount: 3, qaF1Threshold: 0.8, epiThreshold: 0.5, conWindow: 1000, conAttachSigma: 0.5, conNewNodeSigma: -1, conNewNodeMinImp: 7, attachGain: 0.5 },
-  section: { enabled: true, maxMemories: 5, header: 'memories:' },
-  tool: { enabled: true, maxResults: 5, clear: false },
-  intake: { session: { enabled: true, acceptSourceKinds: ['user'] } },
-  emotion: { workspaces: [], alpha: 0.15, tauHours: 4, disclose: false },
-  graph: { synonymCos: 0.8, maxDegree: 8 },
-  inspire: { counterProbability: 0.25 },
 })
 
 /** 全字段 MemoryRecord（对照 types.ts；r_m/red/epi 为 0，con_route pending，counters 全 0）。 */
@@ -316,6 +303,56 @@ describe('MemoryStore 持久化往返', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('bad-id'))
     warn.mockRestore()
     await store.close()
+  })
+})
+
+describe('持久记忆修改', () => {
+  const old = makeRecord({ id: 'old', embedding: [1, 0] })
+  const replacement = makeRecord({
+    id: 'new', embedding: [0, 1], links: [{ kind: 'supersedes', target: old.id }],
+    time_meta: { created_at: 2000, valid_at: 2000 },
+  })
+
+  it.each(['new', 'old'])('写入 %s 失败时仍只有旧值可检索，重开一致', async failedId => {
+    const { backing, open } = await makeEnv()
+    const { store } = await open()
+    await store.putRecord(old)
+    const put = backing.put.bind(backing)
+    backing.put = (table, id, value) => {
+      if (id === failedId) throw new Error('write failed')
+      put(table, id, value)
+    }
+    await expect(store.commitRecord(replacement, { id: old.id, layer: 'episodic' })).rejects.toThrow('write failed')
+    expect(store.retrievable().map(r => r.id)).toEqual(['old'])
+    await store.close()
+    backing.put = put
+    const reopened = await open()
+    expect(reopened.store.retrievable().map(r => r.id)).toEqual(['old'])
+  })
+
+  it('中途退出仅写入了新记录时，重开修复历史区间', async () => {
+    const { backing, open } = await makeEnv()
+    backing.put('episodic', old.id, old)
+    backing.put('episodic', replacement.id, replacement)
+    const { store } = await open()
+    expect(store.retrievableAt(1999).map(r => r.id)).toEqual(['old'])
+    expect(store.retrievableAt(2000).map(r => r.id)).toEqual(['new'])
+  })
+
+  it('遗忘记忆和语义节点后，重开、历史检索、近邻与灵感均不再可见', async () => {
+    const { open } = await makeEnv()
+    const { store } = await open()
+    await store.putRecord(old)
+    await store.putNode(makeNode('gist', [1, 0]))
+    await store.forget(old.id)
+    await store.forget('gist')
+    await store.close()
+    const { store: reopened } = await open()
+    expect(reopened.retrievableAt(1000)).toEqual([])
+    expect(reopened.retrievable()).toEqual([])
+    expect(reopened.similar([1, 0], 5)).toEqual([])
+    expect(reopened.similarNodes([1, 0], 5)).toEqual([])
+    expect(reopened.inspirable()).toEqual([])
   })
 })
 

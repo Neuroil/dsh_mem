@@ -6,7 +6,14 @@
 import type { EmbeddingConfig, HttpModelConfig } from './config.js'
 import { sigmoid } from './metrics.js'
 import { fnv1a } from './scope.js'
+import { redactSecrets, truncateTokens } from './tokens.js'
 import type { EmbeddingProvider, RerankerProvider } from './types.js'
+
+/** 先脱敏再按单条预算截断，避免密钥前缀因截断而逃过识别。 */
+function prepareInput(config: HttpModelConfig) {
+  const limit = config.maxInputTokens ?? 2048
+  return (text: string) => truncateTokens(redactSecrets(text), limit)
+}
 
 /** 本地归一化（服务端向量不保证单位长度，统一在此归一）。 */
 function normalize(v: readonly number[]): number[] {
@@ -38,8 +45,9 @@ async function postJson(
     signal,
   })
   if (!response.ok) {
-    const text = await response.text().catch(() => '')
-    throw new Error(`${endpoint} responded ${response.status}: ${text.slice(0, 300)}`)
+    // 错误响应可能回显输入，日志只保留状态与脱敏后的端点。
+    await response.body?.cancel().catch(() => {})
+    throw new Error(`${redactSecrets(endpoint)} responded ${response.status}`)
   }
   return response.json()
 }
@@ -62,11 +70,12 @@ function deterministicEmbed(text: string, dimensions: number): number[] {
 }
 
 export function createEmbeddingProvider(config: EmbeddingConfig): EmbeddingProvider {
+  const prepare = prepareInput(config)
   if (config.mode === 'deterministic') {
     return {
       dimensions: config.dimensions,
       async embed(texts) {
-        return texts.map((text) => deterministicEmbed(text, config.dimensions))
+        return texts.map((text) => deterministicEmbed(prepare(text), config.dimensions))
       },
     }
   }
@@ -79,7 +88,9 @@ export function createEmbeddingProvider(config: EmbeddingConfig): EmbeddingProvi
       if (texts.length === 0) return []
       const results: number[][] = []
       for (let start = 0; start < texts.length; start += config.batchSize) {
-        const batch = texts.slice(start, start + config.batchSize)
+        const end = Math.min(start + config.batchSize, texts.length)
+        const batch: string[] = []
+        for (let i = start; i < end; i++) batch.push(prepare(texts[i]!))
         const payload = await postJson(
           config.endpoint,
           config.apiKey,
@@ -88,17 +99,17 @@ export function createEmbeddingProvider(config: EmbeddingConfig): EmbeddingProvi
         ) as { data?: Array<{ index?: number; embedding?: number[] }> }
         const rows = payload.data
         if (!Array.isArray(rows) || rows.length !== batch.length) {
-          throw new Error(`${config.endpoint} 返回 ${rows?.length ?? 0} 条嵌入，预期 ${batch.length}`)
+          throw new Error(`${redactSecrets(config.endpoint)} 返回 ${rows?.length ?? 0} 条嵌入，预期 ${batch.length}`)
         }
         // 按 index 对齐回输入顺序，缺失 index 按数组序兜底
         const ordered: Array<number[] | undefined> = new Array(batch.length)
         rows.forEach((row, fallback) => {
           const embedding = row.embedding
-          if (!Array.isArray(embedding)) throw new Error(`${config.endpoint} 返回缺失 embedding 字段`)
+          if (!Array.isArray(embedding)) throw new Error(`${redactSecrets(config.endpoint)} 返回缺失 embedding 字段`)
           ordered[row.index ?? fallback] = normalize(embedding)
         })
         for (const [i, value] of ordered.entries()) {
-          if (!value) throw new Error(`${config.endpoint} 返回嵌入缺口（第 ${i} 条）`)
+          if (!value) throw new Error(`${redactSecrets(config.endpoint)} 返回嵌入缺口（第 ${i} 条）`)
           results.push(value)
         }
       }
@@ -115,11 +126,14 @@ export function createRerankerProvider(
   config: HttpModelConfig,
   embedding: EmbeddingProvider,
 ): RerankerProvider {
+  const prepare = prepareInput(config)
   if (config.mode === 'deterministic') {
     return {
-      async rerank(query, documents) {
+      async rerank(query, documents, signal) {
         if (documents.length === 0) return []
-        const vectors = await embedding.embed([query, ...documents])
+        const inputs = [prepare(query)]
+        for (const doc of documents) inputs.push(prepare(doc))
+        const vectors = await embedding.embed(inputs, signal)
         const [queryVector] = vectors
         if (!queryVector) return []
         return vectors.slice(1).map((docVector) => {
@@ -140,11 +154,11 @@ export function createRerankerProvider(
       const payload = await postJson(
         config.endpoint,
         config.apiKey,
-        { model: config.model, query, documents, top_n: documents.length },
+        { model: config.model, query: prepare(query), documents: documents.map(prepare), top_n: documents.length },
         deadlineSignal(config.timeoutMs, signal),
       ) as RerankResponse
       const rows = payload.results
-      if (!Array.isArray(rows)) throw new Error(`${config.endpoint} 返回缺失 results 字段`)
+      if (!Array.isArray(rows)) throw new Error(`${redactSecrets(config.endpoint)} 返回缺失 results 字段`)
       const collected: Array<[number, number]> = []
       rows.forEach((row, fallback) => {
         const score = row.relevance_score

@@ -46,6 +46,8 @@ export interface RetrieveOptions {
   readonly recentTurns?: readonly string[]
   /** 消融档（设计 §7.1），默认 'full'。 */
   readonly ablation?: RetrievalAblation
+  /** 仅自动注入启用；精排不可用时宁可不注入，也不混用量纲不同的 cue。 */
+  readonly minRelevance?: number
   readonly signal?: AbortSignal
   /** 覆盖最终输出条数（默认 config.mmrTopK）。 */
   readonly topK?: number
@@ -173,6 +175,10 @@ export class MemoryRetriever {
     } catch {
       // 精排失败不致命：降级沿用 cue 序（relevance 缺失，MMR 阶段以 cue 代理）
       rerankPool = [...stages.csls]
+    }
+    if (opts.minRelevance !== undefined) {
+      const floor = opts.minRelevance
+      rerankPool = rerankPool.filter(c => c.relevance !== undefined && c.relevance >= floor)
     }
     stages.rerank = rerankPool.slice(0, cfg.rerankTopK)
 

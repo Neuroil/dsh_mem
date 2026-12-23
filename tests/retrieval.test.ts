@@ -112,6 +112,25 @@ function unitByX(x: number): number[] {
 const QUERY = 'query'
 const QVEC: readonly number[] = [1, 0]
 
+describe('自动注入门槛', () => {
+  const items = [makeItem({ id: 'a', text: 'db', embedding: QVEC, tier: 'hot' })]
+  it('不注入不相关的热门记忆，不计入抑制；主动检索不受影响', async () => {
+    const { retriever } = makeRetriever({ items, vectors: { query: QVEC }, scores: { db: 0.5 } })
+    const auto = await retriever.retrieve(QUERY, { minRelevance: 0.55 })
+    expect(auto.top).toEqual([])
+    expect(auto.suppressed).toEqual([])
+    expect(ids((await retriever.retrieve(QUERY)).top)).toEqual(['a'])
+  })
+
+  it('精排不可用时自动注入不拿 cue 冒充相关性分数', async () => {
+    const { retriever } = makeRetriever({
+      items, vectors: { query: QVEC }, rerankImpl: async () => { throw new Error('offline') },
+    })
+    expect((await retriever.retrieve(QUERY, { minRelevance: 0.55 })).top).toEqual([])
+    expect(ids((await retriever.retrieve(QUERY)).top)).toEqual(['a'])
+  })
+})
+
 /**
  * 全管线夹具（q=[1,0]）：
  *   cos: alpha 0.9 / beta 0.8 / gamma 0.7 / delta 0，r_m 均 0.1

@@ -10,6 +10,11 @@
  *     的使用与抑制事件、层级跃迁触发 M5 重判（EMA）、无跃迁不重判、软失效
  *     记录跳过、重判失败保留旧值不抛。
  */
+import { Context } from '@deepseek-ai/cordis'
+import { MessageId } from '@deepseek-ai/dsh-llm/brand'
+import type { MessageFeedbackVersion } from '@deepseek-ai/dsh-message-feedback'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { FeedbackObserver } from '../src/feedback.js'
 import { describe, expect, it, vi } from 'vitest'
 import {
   applyDecay,
@@ -26,30 +31,17 @@ import {
   zeroCounters,
   type ScoreStoreLike,
 } from '../src/scoring.js'
-import type { Config } from '../src/config.js'
+import { Config } from '../src/config.js'
 import type { InternalLlm, MemoryRecord, RetrievableItem, RetrievalResult, ScoredCandidate, SemanticNode } from '../src/types.js'
 
 // ---- 测试基建 ----
 
 const DAY = 24 * 3600 * 1000
 
-const BASE_CONFIG: Config = {
-  storage: { backend: 'json', unit: 'dsh_mem', version: 1, workspaceScope: false },
-  embedding: { mode: 'deterministic', endpoint: '', model: '', apiKey: '', timeoutMs: 5_000, dimensions: 8, batchSize: 8 },
-  reranker: { mode: 'deterministic', endpoint: '', model: '', apiKey: '', timeoutMs: 5_000 },
-  llm: { provider: 'deepseek', model: 'deepseek-chat', temperature: 0, maxTokens: 2048 },
-  write: { messageWindow: 10, maxCandidates: 8, minImportance: 3, contradictionTopK: 5, contradictionMinCos: 0.8 },
-  retrieval: { l0TopK: 100, cslsTopK: 20, rerankTopK: 8, mmrTopK: 5, mmrLambda: 0.6, cslsK: 10, contextTurns: 3, coldCueBoost: 0.1, cueThreshold: 0.3, pprSeedK: 8, pprDamping: 0.5, pprWeight: 0.2 },
+const BASE_CONFIG = Config({
   tier: { hotThreshold: 8, coldThreshold: 2 },
   score: { useGain: 0.5, suppressPenalty: 0.05, decayTauDays: 180, rejudgeEma: 0.5 },
-  sleep: { enabled: true, minNewMemories: 10, clusterCos: 0.75, clusterMinSize: 3, qaPairCount: 3, qaF1Threshold: 0.8, epiThreshold: 0.5, conWindow: 1000, conAttachSigma: 0.5, conNewNodeSigma: -1, conNewNodeMinImp: 7, attachGain: 0.5 },
-  section: { enabled: true, maxMemories: 5, header: 'memories:' },
-  tool: { enabled: true, maxResults: 5, clear: false },
-  intake: { session: { enabled: true, acceptSourceKinds: ['user'] } },
-  emotion: { workspaces: [], alpha: 0.15, tauHours: 4, disclose: false },
-  graph: { synonymCos: 0.8, maxDegree: 8 },
-  inspire: { counterProbability: 0.25 },
-}
+})
 
 function makeRecord(over: Partial<MemoryRecord> = {}): MemoryRecord {
   return {
@@ -417,5 +409,149 @@ describe('inspired 记账（P3-4 灵感通道效用闭环）', () => {
 
     expect(store.records.get('m1')!.counters.used_count).toBe(1)
     expect(store.records.get('m1')!.counters).not.toHaveProperty('inspired_count')
+  })
+})
+
+describe('用户反馈校正已入账的使用增益', () => {
+  function setup() {
+    const store = new FakeStore()
+    store.records.set('m1', makeRecord())
+    store.records.set('m2', makeRecord({ id: 'm2' }))
+    store.nodes.set('n1', makeNode())
+    const ctx = new Context()
+    const clock = { now: 1_000 }
+    const keeper = new ScoreKeeper({ llm: new FakeLlm(), store, config: BASE_CONFIG, now: () => clock.now })
+    const observer = new FeedbackObserver(async (scope, uses, rating) => {
+      if (scope !== 'workspace') throw new Error('wrong scope')
+      await keeper.recordFeedback(uses, rating)
+    }, (_msg, error) => { throw error })
+    observer.install(ctx)
+    const session = Session.create(SessionId('s'))
+    return { store, keeper, ctx, observer, session, clock }
+  }
+
+  function respond(ctx: Context, session: Session, id: string, step = 1) {
+    const event = session.append('assistant/message', {
+      turn: 1, step, stream: [],
+      message: {
+        role: 'assistant', id: MessageId(id), content: [{ type: 'text', text: '了解。' }],
+        source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+      },
+    }, { surfaceOp: 'append' })
+    ctx.emit('session/event', session, event)
+  }
+
+  function put(session: Session, id: string, rating: 'positive' | 'negative') {
+    return session.append('feedback/message-put', {
+      sessionId: session.id,
+      item: {
+        messageId: MessageId(id), rating, createdAt: 1_000, updatedAt: 1_001,
+        version: `v${session.snapshotEvents().length}` as MessageFeedbackVersion,
+      },
+    })
+  }
+
+  it('同名消息跨会话隔离；记录和节点均只调整展示项，修改、撤回和重放不重复增益', async () => {
+    const { store, keeper, ctx, observer, session } = setup()
+    const winners = [makeCandidate('m1', 'episodic', 0.6), makeCandidate('n1', 'semantic', 0.2)]
+    observer.expose(session.id, 'workspace', keeper.recordRetrieval(makeRetrieval(winners, [makeCandidate('m2', 'episodic')])))
+    respond(ctx, session, 'answer')
+    ctx.emit('session/event', session, session.append('turn/end', { turn: 1, reason: { kind: 'completed' } }))
+    const other = Session.create(SessionId('other'))
+    respond(ctx, other, 'answer')
+    await ctx.parallel('session/event', other, put(other, 'answer', 'negative'))
+    const positive = put(session, 'answer', 'positive')
+    await ctx.parallel('session/event', session, positive)
+    await ctx.parallel('session/event', session, put(session, 'answer', 'positive'))
+    expect(store.get('m1')!.S).toBeCloseTo(5.8)
+    expect(store.getNode('n1')!.S).toBeCloseTo(6.2)
+    await ctx.parallel('session/event', session, put(session, 'answer', 'negative'))
+    await ctx.parallel('session/event', session, positive)
+    expect(store.get('m1')!.S).toBeCloseTo(5)
+    expect(store.getNode('n1')!.S).toBeCloseTo(5)
+    await ctx.parallel('session/event', session, session.append('feedback/message-delete', {
+      sessionId: session.id, messageId: MessageId('answer'),
+    }))
+    expect(store.get('m1')!.S).toBeCloseTo(5.4)
+    expect(store.getNode('n1')!.S).toBeCloseTo(5.6)
+    expect(store.get('m1')!.counters.used_count).toBe(1)
+    expect(store.getNode('n1')!.counters?.used_count).toBe(1)
+    expect(store.get('m2')!.S).toBeCloseTo(4.95)
+  })
+
+  it('各步按当时的自动注入和工具结果归因；同轮复用回执只校正一次，跨轮不串账', async () => {
+    const { store, keeper, ctx, observer, session } = setup()
+    const first = [makeCandidate('m1', 'episodic'), makeCandidate('m2', 'episodic')]
+    observer.expose(session.id, 'workspace', keeper.recordRetrieval({ ...makeRetrieval(first), source: 'auto' }), first)
+    respond(ctx, session, 'first')
+    observer.expose(session.id, 'workspace', keeper.recordRetrieval(makeRetrieval([makeCandidate('n1', 'semantic')])))
+    observer.expose(session.id, 'workspace', Promise.resolve([]), [first[1]!])
+    respond(ctx, session, 'second', 2)
+    await ctx.parallel('session/event', session, put(session, 'second', 'positive'))
+    expect(store.get('m1')!.S).toBeCloseTo(5.125)
+    expect(store.get('m2')!.S).toBeCloseTo(5.25)
+    expect(store.getNode('n1')!.S).toBeCloseTo(6)
+    await ctx.parallel('session/event', session, put(session, 'first', 'positive'))
+    expect(store.get('m1')!.S).toBeCloseTo(5.25)
+    expect(store.get('m2')!.S).toBeCloseTo(5.25)
+    expect(store.get('m2')!.counters.used_count).toBe(1)
+    expect(store.getNode('n1')!.S).toBeCloseTo(6)
+    ctx.emit('session/event', session, session.append('turn/end', { turn: 1, reason: { kind: 'completed' } }))
+    respond(ctx, session, 'later')
+    await ctx.parallel('session/event', session, put(session, 'later', 'negative'))
+    expect(store.getNode('n1')!.S).toBeCloseTo(6)
+  })
+
+  it('自动权重只乘使用增益，反馈复用原权重，不减弱落选惩罚', async () => {
+    const { store } = setup()
+    const config = { ...BASE_CONFIG, score: { ...BASE_CONFIG.score, autoUseWeight: 0.2 } }
+    const keeper = new ScoreKeeper({ llm: new FakeLlm(), store, config, now: () => 1_000 })
+    const uses = await keeper.recordRetrieval({
+      ...makeRetrieval([makeCandidate('n1', 'semantic')], [makeCandidate('m1', 'episodic')]),
+      source: 'auto',
+    })
+    expect(store.getNode('n1')!.S).toBeCloseTo(5.1)
+    expect(store.get('m1')!.S).toBeCloseTo(4.95)
+    await keeper.recordFeedback(uses, 'positive')
+    expect(store.getNode('n1')!.S).toBeCloseTo(5.2)
+    await keeper.recordFeedback(uses, 'negative')
+    expect(store.getNode('n1')!.S).toBeCloseTo(5)
+  })
+
+  it('冷会话 feedback/committed 按原输出序号匹配，晚到校正保留其他使用和时间衰减', async () => {
+    const { store, keeper, ctx, observer, session, clock } = setup()
+    const scored = keeper.recordRetrieval(makeRetrieval([makeCandidate('m1', 'episodic', 0.6)]))
+    observer.expose(session.id, 'workspace', scored)
+    respond(ctx, session, 'answer')
+    ctx.emit('session/disposed', session)
+    await scored
+    clock.now += 180 * DAY
+    await keeper.recordRetrieval(makeRetrieval([makeCandidate('m1', 'episodic', 0)]))
+    put(session, 'answer', 'negative')
+    const prefix = { meta: session.header, events: session.snapshotEvents(), inheritedEventCount: session.inheritedEventCount }
+    await ctx.parallel('feedback/committed', { ...prefix, events: prefix.events.slice(1) })
+    expect(store.get('m1')!.S).toBeCloseTo(5.4 / Math.E + 0.25)
+    await ctx.parallel('feedback/committed', prefix)
+    await ctx.parallel('feedback/committed', prefix)
+    expect(store.get('m1')!.S).toBeCloseTo(5 / Math.E + 0.25)
+    expect(store.get('m1')!.counters.used_count).toBe(2)
+  })
+
+  it('已失效和已遗忘目标均不再接受反馈、使用或抑制事件', async () => {
+    const { store, keeper } = setup()
+    const winners = [makeCandidate('m1', 'episodic'), makeCandidate('m2', 'episodic'), makeCandidate('n1', 'semantic')]
+    const uses = await keeper.recordRetrieval(makeRetrieval(winners))
+    const invalid = { ...store.get('m1')!, time_meta: { ...store.get('m1')!.time_meta, invalid_at: 1_001 } }
+    const forgotten = { ...store.get('m2')!, flags: { forgotten: true } }
+    const node = { ...store.getNode('n1')!, forgotten: true }
+    store.records.set('m1', invalid)
+    store.records.set('m2', forgotten)
+    store.nodes.set('n1', node)
+    await keeper.recordFeedback(uses, 'positive')
+    expect(await keeper.recordRetrieval(makeRetrieval(winners))).toEqual([])
+    await keeper.recordRetrieval(makeRetrieval([], winners))
+    expect(store.get('m1')).toBe(invalid)
+    expect(store.get('m2')).toBe(forgotten)
+    expect(store.getNode('n1')).toBe(node)
   })
 })

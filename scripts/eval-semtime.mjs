@@ -28,6 +28,7 @@
  *   npm run eval:semtime -- --corpus data/corpus.jsonl --queries data/queries.jsonl
  */
 import { readFileSync } from 'node:fs'
+import { Config } from '../lib/config.js'
 import { createEmbeddingProvider, createRerankerProvider } from '../lib/embedding.js'
 import { epiLexical } from '../lib/judges.js'
 import { cosine } from '../lib/metrics.js'
@@ -48,9 +49,7 @@ const RECENCY_HOURLY = 0.995
 const MS_PER_HOUR = 3600 * 1000
 const DAY = 24 * MS_PER_HOUR
 
-// ---- config: mirrors src/config.ts defaults ----
-const config = {
-  storage: { backend: 'json', unit: 'dsh_mem', version: 1, workspaceScope: false },
+const config = Config({
   embedding: {
     mode: args['embedding-mode'] ?? 'deterministic',
     endpoint: args['embedding-endpoint'] ?? 'https://api.siliconflow.cn/v1/embeddings',
@@ -67,27 +66,8 @@ const config = {
     apiKey: args['reranker-api-key'] ?? process.env.RERANKER_API_KEY ?? '',
     timeoutMs: 30000,
   },
-  llm: { provider: 'echo', model: 'echo', temperature: 0, maxTokens: 2048 },
-  write: { messageWindow: 10, maxCandidates: 8, minImportance: 3, contradictionTopK: 5, contradictionMinCos: 0.8 },
-  retrieval: {
-    l0TopK: 100, cslsTopK: 20, rerankTopK: 8, mmrTopK: 5, mmrLambda: 0.6,
-    cslsK: 10, contextTurns: 0, coldCueBoost: 0.1, cueThreshold: 0.3,
-    pprSeedK: 8, pprDamping: 0.5, pprWeight: 0.2,
-  },
-  tier: { hotThreshold: 8, coldThreshold: 2 },
-  score: { useGain: 0.5, suppressPenalty: 0.05, decayTauDays: 180, rejudgeEma: 0.5 },
-  sleep: {
-    enabled: true, minNewMemories: 10, clusterCos: 0.75, clusterMinSize: 3, qaPairCount: 3,
-    qaF1Threshold: 0.8, epiThreshold: 0.99, conWindow: 1000, conAttachSigma: 0.5,
-    conNewNodeSigma: -1, conNewNodeMinImp: 7, attachGain: 0.5,
-  },
-  section: { enabled: true, maxMemories: 5, header: 'memories:' },
-  tool: { enabled: true, maxResults: 5 },
-  intake: { session: { enabled: true, acceptSourceKinds: ['user'] } },
-  emotion: { workspaces: [], alpha: 0.15, tauHours: 4, disclose: false },
-  graph: { synonymCos: 0.8, maxDegree: 8 },
-  inspire: { counterProbability: 0.25 },
-}
+  retrieval: { contextTurns: 0 },
+})
 
 // ---- load dataset ----
 function readJsonl(path) {

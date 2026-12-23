@@ -81,6 +81,7 @@ export interface MoodState {
 
 /** Where this memory came from (session log provenance, for audit only). */
 export interface MemoryOrigin {
+  readonly source?: 'turn' | 'add' | 'update'
   readonly session_id: string
   readonly turn: number
   readonly seq: number
@@ -121,6 +122,8 @@ export interface MemoryRecord {
   flags: {
     superseded_by?: string
     compressed_into?: string
+    /** 用户要求遗忘：不再用于任何检索（含时间旅行），不删除底层记录。 */
+    forgotten?: boolean
     qa_passed?: boolean
     /** §2.3 第 3 步：QA/epi 闸门拒收的"不可压缩"标记；全簇标记后需新成员加入才重试。 */
     incompressible?: boolean
@@ -149,6 +152,7 @@ export interface SemanticNode {
   counters?: ScoreCounters
   /** 被新记忆推翻时指向取代者（支柱五完整版，P2；与记录 flags.superseded_by 同义）。 */
   superseded_by?: string
+  forgotten?: boolean
 }
 
 /** One QA pair for the sleep-cycle compression gate (§2.3 step 3). */
@@ -224,11 +228,11 @@ export interface RetrievalResult {
   /** Candidates that competed and lost in the final selection (weak-form suppression, §2.2). */
   readonly suppressed: readonly ScoredCandidate[]
   /**
-   * 检索来源标记（P3-4）：缺省视为常规检索（memory_search / 自动注入）；
+   * 缺省为主动检索；自动展示标记 'auto'，增益按 autoUseWeight 折算。
    * `'inspire'` = 灵感通道采样结果——使用事件照常增益 S（效用闭环），但
    * counters.inspired_count 单独累加（wild-card 使用率可量化）。
    */
-  readonly source?: 'inspire'
+  readonly source?: 'inspire' | 'auto'
 }
 
 /**
@@ -263,7 +267,7 @@ export interface RerankerProvider {
 
 /** Internal LLM call surface (M5 scoring / contradiction / extraction) over `ctx.llm`. */
 export interface InternalLlm {
-  complete(system: string, user: string, signal?: AbortSignal): Promise<string>
+  complete(system: string, user: string, signal?: AbortSignal, maxOutputTokens?: number): Promise<string>
 }
 
 /** One nearest-neighbour hit from the vector index. */

@@ -249,7 +249,7 @@ export function makeRecord({ id, text, embedding, imp = 6, now = Date.now() }) {
 /**
  * 确定性 InternalLlm 替身：按 system 提示词特征分流到各判定，返回合法 JSON。
  * calls 计数每类调用次数（LLM 调用次数是写入/睡眠路径的真实成本维度）。
- * behavior 可覆盖默认应答；candidates(user) 供给候选抽取（返回字符串数组）。
+ * behavior 可覆盖默认应答；candidates(user) 供给候选文本，抽取时一并返回评分。
  */
 export function stubLlm(behavior = {}) {
   const calls = { extract: 0, importance: 0, contradiction: 0, gist: 0, qaGen: 0, qaAnswer: 0, compat: 0 }
@@ -260,7 +260,10 @@ export function stubLlm(behavior = {}) {
       if (system.includes('distill durable memories')) {
         calls.extract++
         const candidates = behavior.candidates?.(user) ?? []
-        return JSON.stringify(candidates)
+        return JSON.stringify({
+          memories: candidates.map((text) => ({ text, ...importance })),
+          turn_mood: { valence: 0, arousal: 0 },
+        })
       }
       if (system.includes('score how strongly')) {
         calls.importance++

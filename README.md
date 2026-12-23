@@ -247,7 +247,7 @@ curl http://127.0.0.1:8081/health
 - 启动日志：`[dsh-mem] started: backend=…, workspaceScope=…, clearTool=…`；首个会话事件后：`scope opened: unit=… (N valid memories)`；
 - 每轮 `turn/end` 后（有写入时）：`turn N: wrote X, superseded Y, dropped Z`；
 - 睡眠周期触发后：`sleep cycle: C clusters (M migrated, G gated), refreshed R records / N nodes, decayed R'/N'`；
-- 默认可调用 `memory_search` 和 `memory_add`（陪伴白名单工作区另有 `memory_inspire`；开启 `tool.clear` 后另有 `memory_clear`）；库非空且命中时，`memory_search` 结果与自动记忆 section 出现在上下文（语义节点带 `gist` 标记）；
+- 默认可调用 `memory_search`、`memory_add`、`memory_update` 和 `memory_forget`。陪伴白名单工作区另有 `memory_inspire`；开启 `tool.clear` 后另有 `memory_clear`；
 - storage 介质上出现 unit：json 后端每 unit 一个 `~/.dsh/storages/<unit>.json`；sqlite 后端全部 unit 在同一 `<path>.sqlite` 内（表名 `u_<unit>_episodic` / `u_<unit>_semantic`）。
 
 ## 产出结果
@@ -256,11 +256,11 @@ curl http://127.0.0.1:8081/health
 
 ```
 Relevant long-term memories (semantic retrieval; recency was not a factor):
-1. 用户偏好用 PostgreSQL 作为生产数据库  [id=9f2ac1… score=0.812 tier=warm]
-2. 部署延迟通常由配置复杂性导致  [id=41b7de… score=0.774 tier=warm]
+- 用户偏好用 PostgreSQL 作为生产数据库
+- 部署延迟通常由配置复杂性导致
 ```
 
-评分排序是纯语义的：十年前相关的原则性记忆可以排在上一分钟的闲聊之前。同一轮内展开查询不变时复用检索结果，不重复调用嵌入/重排端点。
+自动注入只接受精排相关性不低于 `section.minRelevance`（默认 0.55）的结果。即使是 hot 记忆，也可能全部不入选。精排失败时不注入，主动搜索仍可降级检索。按模型实际分数分布调节阈值。展开查询和库内容不变时同轮复用结果；同一条记忆同一轮只获得一次自动增益。要查看 ID、分数或来源层，使用 `memory_search`。
 
 ### 2. `memory_search` 工具（模型主动召回）
 
@@ -307,7 +307,7 @@ Relevant long-term memories (semantic retrieval; recency was not a factor):
 | `mood` | 'counter'，可选 | 情绪对冲：以 `inspire.counterProbability` 概率切换到「valence 与当前心境相反的高 S」分布（用户低落时偏向翻出积极记忆）；当前无 mood 时静默忽略 |
 
 - **确定性节奏**：seed = 工作区 ⊕ 本地日期 ⊕ topic——同一天同话题返回同样的灵感，跨天自然换一批（无任何定时器）。
-- **仅 `emotion.workspaces` 白名单工作区可用**（陪伴场景特性）；agent 工作区调用返回规范 error 值引导用 `memory_search`，零行为影响。
+- **仅 `emotion.workspaces` 白名单工作区可用**，在符合条件的 agent 上注册；其他工作区不发布工具定义。
 - **效用闭环**：翻出的记忆照常计入 S 使用增益并另计 `inspired_count`（wild-card 使用率 = inspired_count / used_count）——被用过的灵感沉回正常排序、下一个冷门者顶上；该使用率是将来是否纳入自动注入的决策依据（当前仅模型主动调用）。
 
 ```json
@@ -329,8 +329,22 @@ Relevant long-term memories (semantic retrieval; recency was not a factor):
 
 - `text` 必填，去掉首尾空白后直接写入当前工作区。空白文本返回 `error`，不写库。
 - 新增成功返回 `{ "added": true, "id": "…" }`，同一轮即可用 `memory_search` 检索。原文相同或判定为语义重复时，返回 `added: false` 和已有记录或语义节点的 `id`。
-- 主动写入跳过候选抽取和 `write.minImportance` 筛选，仍按重要性评分分层，沿用矛盾判定和软失效规则。回合结束仍会自动总结，抽到相同内容时按原规则去重。
-- `tool.enabled` 和 `intake.session.enabled` 均为 `true` 时可用（默认）。关闭后者同时停用自动写入和 `memory_add`，不影响检索。
+- 主动写入跳过候选抽取和 `write.minImportance` 筛选，仍按重要性评分分层，沿用矛盾判定和软失效规则。回合结束从转录中移除已处理的原文，若还有内容则只提取遗漏事实，并在同一次调用中给候选评分。没有剩余内容时不发抽取请求。
+- `tool.enabled` 和 `intake.session.enabled` 均为 `true` 时可用（默认）。关闭后者同时停用自动写入和三个写入工具，不影响检索。
+
+### 2d. 更正和遗忘
+
+先用 `memory_search` 确认目标 ID，工具只操作当前作用域。
+
+- `memory_update({ id, text })`：针对当前有效记忆或语义节点写入完整的新表述，返回新 ID；旧版本可以用 `at` 查询。目标过期、重复或写入失败时不替换原记录。
+- `memory_forget({ id, confirm: true })`：用户明确要求遗忘时使用。指定条目不再参与普通检索、历史检索、自动注入和灵感采样。**这是逻辑遗忘，不是物理擦除**；不清除会话日志、备份，也不会自动清除其他独立记录里的同类事实。
+- 来源在记录的 `origin` 中，`source` 区分 `turn`、`add`、`update`。自动写入的 `seq` 是批次内序号，主动写入有来源时使用助手事件序号。
+
+### 用量和隐私
+
+`MemoryRuntime.start()` 返回实例的 `getUsage()` 和 `dsh-mem` 调试日志提供当前插件实例内部 LLM 的累计用量：`calls`、`missingUsage`、`inputTokens`、`outputTokens`、`cacheReadTokens`、`cacheWriteTokens`、`reasoningTokens`。仅统计宿主流上报的数值，不含主对话模型、嵌入或重排服务；重载后清零。思考量不要重复计入输出。
+
+预算用本地字符估算（约 3 个 ASCII 字符或 1 个非 ASCII UTF-16 码元算 1 Token），**不是账单硬上限**。自动注入跳过放不下的整条事实。插件对常见密钥、口令赋值、Bearer 凭据、私钥块等做规则脱敏，主动写入检测到凭据会拒绝。规则无法识别所有隐私数据，也不清理旧介质。云端嵌入、重排及 LLM 仍会收到处理后的内容。
 
 ### 3. 持久记忆库（经宿主 ctx.storage 持久化，介质由存储后端决定）
 
@@ -354,8 +368,8 @@ Relevant long-term memories (semantic retrieval; recency was not a factor):
 兜底衰减：S ← S·e^(−Δt/τ)                          τ = score.decayTauDays = 180 天（半衰期 ≈ 125 天）
 ```
 
-- **成功使用 = 进入最终上下文**（两条检索通道的 top 输出，scoring.ts 记账）。设计所列"被采纳"信号（ctx.messageFeedback）不在当前依赖集内（专用包 `@deepseek-ai/dsh-message-feedback` 已发布但尚未纳入依赖集，P1 对 ctx.schedule 的同款取舍）：按"未被纠正"默认成立即时入账，接入后可改为确认制。
-- **兜底衰减是工程保险**：只影响分层、永不删除。以 `counters.last_decay_at` 为锚**惰性求值**（事件路径先补衰减再加减增量，睡眠周期第 7 步全库批处理），与逐日衰减数学等价；只作用于仍在检索宇宙的记录/节点。
+- 自动展示按 `score.autoUseWeight`（默认 0.5）折算，主动搜索按完整增益记账。宿主对助手回答的正反馈再加一次对应增益，负反馈撤销这次增益，取消反馈恢复原值。仅关联本次运行中实际展示并成功记账的条目，保留最多 512 条回答的关联；不把点赞当作某条事实正确的证明。
+- **兜底衰减**只影响分层、永不删除。事件路径按 `counters.last_decay_at` 惰性补算，睡眠周期轮换维护。
 - **分层**：S ≥ 8 hot、2–8 warm、< 2 cold；cold 需更强语义线索（CSLS cue 再 +0.1）。tier 随 S 动态跃迁；**事件驱动的跃迁触发 M5 重判**（新判分按 `score.rejudgeEma` EMA 混入），衰减引起的跃迁不重判（衰减不构成重要性的新证据，防边界穿越烧调用）。
 - 语义节点同构：使用/抑制事件、兜底衰减都作用（P1 只有挂入增益 attachGain）。
 
@@ -369,7 +383,7 @@ Relevant long-term memories (semantic retrieval; recency was not a factor):
 turn/end 信号门控触发（自上次周期新写入 ≥ `sleep.minNewMemories`，默认 10；fire-and-forget 不阻塞会话，运行中不重入）：
 
 ```
-1. 聚类     pairwise 余弦 ≥ clusterCos 的有效未压缩记忆 → 连通分量；
+1. 聚类     从待处理记录出发，沿余弦 ≥ clusterCos 的相似边查找新旧邻居；每轮限制展开数量；
            簇大小 ≥ clusterMinSize 且簇内平均 pairwise 余弦 ≥ clusterCos（链式传导被平均值拦截）
 2. gist    LLM 对簇摘要抽象（"用户多次提到部署延迟与配置复杂性相关"）
 3. QA 闸门  从簇生成 QA 对、仅以 gist 作答，平均 token 级 F1 ≥ qaF1Threshold(0.8) 才放行；
@@ -380,9 +394,11 @@ turn/end 信号门控触发（自上次周期新写入 ≥ `sleep.minNewMemories
 5. M6 评估  gist 的完整 epi = σ(z(实体密度)+z(时间密度)−z(探针相关度))，低于 epiThreshold 才迁移；
            epi 下降量 = "细节遗忘量"的量化
 6. 迁移     成员 compressed_into 指向节点、记录 compressed_at 归档时点，退出检索池
-7. 刷新     全库 r_m/red 与节点 r_m 重算（§3.2/§3.3"夜间刷新"；无簇时也执行）；
+7. 刷新     按批轮换重算记录 r_m/red 和节点 r_m（无簇时也执行）；
            兼施 S 兜底衰减（§2.1，P2）：留层记录与有效节点 S·e^(−Δt/τ)，衰减跃迁不触发 M5 重判
 ```
+
+工作区内复用待处理队列，重启后从有效池重建。超过批量限制的大连通分量不强行压缩；簇处理耗尽预算时保留原始记忆。查找邻居仍需扫描有效池，不等于常数时间。
 
 ### 5. 仓库工件
 
@@ -558,7 +574,9 @@ src/
   write-path.ts   写入管线（§5.1 七步 + §2.5 完整版：时间重叠闸 + 语义节点软失效；单候选失败不中断整轮）
   sleep-cycle.ts  睡眠巩固周期（§2.3 七步 + 第 7 步 S 兜底衰减；迁移带 compressed_at 归档时点 + 同簇建边）
   runtime.ts      编排：会话观察、agent 定域自动注入、ScoreKeeper 记账接线、睡眠周期触发
-  tool.ts         memory_search 工具（含 at 时间旅行参数）+ memory_inspire（P3-4 灵感通道，仅陪伴工作区）+ memory_clear（开发/测试硬删除，默认关）+ section 文本渲染
+  tool.ts         记忆搜索、写入、更正、遗忘、灵感和清库工具，精简 section 渲染
+  feedback.ts     助手回答与实际展示记忆的关联及反馈校正
+  tokens.ts       Token 估算、截断及常见凭据脱敏
 ```
 
 实现选择说明：自动注入落在 `system-prompt/assemble` waterfall（agent 定域注册）而非 `ctx.systemPrompt.section()`——后者 text provider 是同步签名，承载不了异步检索链路；前者为官方文档同章节列出的扩展点。检索查询取自 `agent/inbox/claimed` 的待处理输入 ⊕ 最近对话尾部。
@@ -573,18 +591,22 @@ src/
 | `graph.synonymCos`(0.8) / `maxDegree`(8) | 语义图 related 边（P3-2）：同义边余弦阈值与每记录度数上限（聚类建边 + 矛盾调用扩产出 + 同义边三件套） |
 | `embedding.*` | mode(http/deterministic)、endpoint、model、apiKey、dimensions(1024)、batchSize——endpoint 出厂默认 SiliconFlow；本地 llama.cpp 为 `http://127.0.0.1:8080/v1/embeddings`（见「推荐：本地部署 llama.cpp」） |
 | `reranker.*` | 同上（无 dimensions；本地 llama.cpp 为 `http://127.0.0.1:8081/v1/rerank`） |
-| `llm.provider` / `model` / `temperature`(0) / `maxTokens` | 内部判分调用（经 ctx.llm） |
+| `embedding.maxInputTokens` / `reranker.maxInputTokens`（各 2048） | 每条输入的独立预算，含重排查询和候选文档 |
+| `llm.provider` / `model` / `temperature`(0) / `maxTokens`(2048) / `reasoningEffort`(`off`) | 内部 LLM；可选 `off`、`low`、`high`、`max`、`provider`。适配器不支持指定思考强度时选 `provider`，省略此参数 |
+| `write.maxInputTokens`(4096) | 抽取用对话文本与本轮已保存提示的合计预算，不含固定系统指令 |
 | `write.messageWindow`(10) / `maxCandidates`(8) / `minImportance`(3) / `contradictionTopK`(5) / `contradictionMinCos`(0.8) | 写入路径 |
 | `retrieval.l0TopK`(100) / `cslsTopK`(20) / `rerankTopK`(8) / `mmrTopK`(5) / `mmrLambda`(0.6) / `cslsK`(10) / `contextTurns`(3) / `coldCueBoost`(0.1) / `cueThreshold`(0.3) / `pprSeedK`(8) / `pprDamping`(0.5) / `pprWeight`(0.2) | 检索链路；ppr 三键（P3-3）= 确定性联想：L0 top-N 为种子在语义图上跑 PPR、分数只进排序键（不进召回与 cold 门控），`pprWeight`=0 关闭、图无边时自动跳过 |
 | `tier.hotThreshold`(8) / `coldThreshold`(2) | 分层（S ≥ 8 hot，S < 2 cold） |
 | `score.useGain`(0.5) / `suppressPenalty`(0.05) / `decayTauDays`(180) / `rejudgeEma`(0.5) | 支柱一 S 动态（§2.1）：使用增益 α / 抑制惩罚 ε / 兜底衰减 τ（天）/ 跃迁重判 EMA 权重 |
+| `score.autoUseWeight`(0.5) | 自动注入相对主动检索的增益比例 |
+| `sleep.maxTokens`(8192) / `batchSize`(128) | 每周期内部 LLM 估算预算（含重试）和增量聚类、轮换维护的批量上限 |
 | `sleep.enabled` / `minNewMemories`(10) | 睡眠周期开关与触发阈值（新写入计数） |
 | `sleep.clusterCos`(0.75) / `clusterMinSize`(3) | 聚类边阈值（兼簇内平均 pairwise 下限）与最小簇大小 |
 | `sleep.qaPairCount`(3) / `qaF1Threshold`(0.8) | QA 闸门：每簇问答对数与平均 F1 阈值 |
 | `sleep.epiThreshold`(0.5) | gist 的 M6 epi 迁移阈值（低于才迁语义层） |
 | `sleep.conWindow`(1000) / `conAttachSigma`(0.5) / `conNewNodeSigma`(−1) / `conNewNodeMinImp`(7) / `attachGain`(0.5) | M4 路由：z 基线窗口与三档路由阈值、挂入增益 |
-| `section.enabled` / `maxMemories`(5) / `header` | 自动注入通道 |
-| `tool.enabled` / `maxResults`(5) / `clear`(false) | `memory_search`、`memory_add`（还需开启 `intake.session.enabled`）与 `memory_inspire`；`clear` 单独开启 `memory_clear`（按工作区硬删除全部长期记忆的开发/测试工具，仅供测试迭代） |
+| `section.enabled` / `maxMemories`(5) / `header` / `minRelevance`(0.55) / `maxTokens`(384) | 自动注入开关、条数、表头、相关性下限、总预算 |
+| `tool.enabled` / `maxResults`(5) / `clear`(false) | 搜索和记忆工具；主动写入、更正、遗忘还需 `intake.session.enabled`。`clear` 独立开启开发用硬删除 |
 | `inspire.counterProbability`(0.25) | 灵感通道 counter 情绪对冲臂的切换概率（P3-4，仅 `emotion.workspaces` 白名单工作区 + `mood:'counter'` 参数时生效） |
 
 ## 排障
@@ -613,6 +635,6 @@ src/
 
 ## 明确不在 P2（后续里程碑）
 
-messageFeedback"被采纳"确认制（S 增益目前按"未被纠正"默认即时入账，§5.0 所列 seam 的类型不在依赖集内）、LoCoMo 式活宿主端到端回放；语义图 PPR 联想检索、spacing 加权、sur、valence 情绪一致性检索（P3，设计 §6/§10）。
+LoCoMo 式活宿主端到端回放、spacing 加权、sur 和 valence 情绪一致性检索。
 
-已知接受的取舍（P2）：跨写链并发 `updateRecord` 的丢失更新窗口延续 P1 声明（最坏一次 flag/计数/S 增量，可被下一周期自愈）；写入路径与睡眠周期可并发写同一 unit 的不同记录（KvUnit 单调用原子、整链不串行是宿主契约给调用方的自由度）；兜底衰减与全库统计刷新同门控（`sleep.enabled=false` 时离线维护整体停摆，事件路径的惰性衰减追补仍然生效）。另：`memory_clear`（`tool.clear` 开启时）是全库唯一硬删除路径（「永不删除」的唯一例外），按作用域清库、时间旅行不可回溯，仅供测试迭代（全景图 §9.4）。
+并发边界：同一插件实例对每个工作区串行执行写入、记账、反馈和睡眠任务。后台任务不会阻塞回合结束，但主动写入可能需要等同一工作区的任务完成。替换先持久化带 `supersedes` 边的新版本，再使旧版失效；旧版写失败时撤回新版本，进程中断后重开会按替换边补齐失效。不同进程不能依赖此队列协调同一个库。

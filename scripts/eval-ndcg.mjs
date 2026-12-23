@@ -15,6 +15,7 @@
  *   node scripts/eval-ndcg.mjs --corpus data/corpus.jsonl --queries data/queries.jsonl
  */
 import { readFileSync } from 'node:fs'
+import { Config } from '../lib/config.js'
 import { createEmbeddingProvider, createRerankerProvider } from '../lib/embedding.js'
 import { MemoryRetriever } from '../lib/retrieval.js'
 import { createVectorIndex } from '../lib/vector-store.js'
@@ -29,9 +30,7 @@ const queriesPath = args.queries ?? 'data/queries.jsonl'
 const ndcgAt = Number(args['ndcg-at'] ?? 10)
 const recallAt = Number(args['recall-at'] ?? 50)
 
-// ---- config: mirrors src/config.ts defaults ----
-const config = {
-  storage: { backend: 'json', unit: 'dsh_mem', version: 1, workspaceScope: false },
+const config = Config({
   embedding: {
     mode: args['embedding-mode'] ?? 'deterministic',
     endpoint: args['embedding-endpoint'] ?? 'https://api.siliconflow.cn/v1/embeddings',
@@ -50,22 +49,9 @@ const config = {
   },
   retrieval: {
     l0TopK: Number(args['l0-topk'] ?? 100),
-    cslsTopK: 20,
-    rerankTopK: 8,
-    mmrTopK: 5,
-    mmrLambda: 0.6,
-    cslsK: 10,
     contextTurns: 0,
-    coldCueBoost: 0.1,
-    cueThreshold: 0.3,
-    // PPR 默认与 src/config.ts 一致；本脚本的合成语料 links 恒空 → 图无边，
-    // PPR 精确跳过（喂带 links 的语料即可测联想档）
-    pprSeedK: 8,
-    pprDamping: 0.5,
-    pprWeight: 0.2,
   },
-  tier: { hotThreshold: 8, coldThreshold: 2 },
-}
+})
 
 // ---- load dataset ----
 function readJsonl(path) {

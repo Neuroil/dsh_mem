@@ -6,10 +6,8 @@
  *   被抑制：    S ← S − ε                                 ε = score.suppressPenalty
  *   兜底衰减：  S ← S·e^(−Δt/τ)                           τ = score.decayTauDays
  *
- * - 「成功使用」= 进入最终上下文（两条检索通道的 top 输出，§2.1）。设计所列
- *   「被采纳」信号（ctx.messageFeedback / feedback/committed）不在当前依赖集内
- *   （P1 对 ctx.schedule 的同款取舍）：按「未被纠正」默认成立处理，增益在
- *   使用时点即时入账；接入该 seam 后可改为确认制（架构文档记录该边界）。
+ * - 上下文实际展示的记忆先按使用入账；反馈只修正当次增益（赞翻倍、踩抵消、
+ *   撤销回到原值），不新增使用次数。延迟反馈随原增益一起衰减。
  * - 兜底衰减是工程保险（§2.1）：只影响分层、永不触发删除。衰减以
  *   counters.last_decay_at（缺省 created_at）为锚**惰性求值**——指数衰减可乘
  *   复合，事件路径先补齐自锚点以来的衰减再加/减事件增量，睡眠周期第 7 步
@@ -22,6 +20,7 @@
  *   衰减是工程保险、不构成重要性的新证据（同时防边界反复穿越烧调用）。
  */
 import type { Config } from './config.js'
+import type { MessageFeedbackRating } from '@deepseek-ai/dsh-message-feedback'
 import { judgeImportance } from './judges.js'
 import { tierOf } from './memory-store.js'
 import type {
@@ -87,11 +86,12 @@ export function applyUseEvent(
   now: number,
   config: Config,
   inspired = false,
+  weight = 1,
 ): ScoreEventOutcome<MemoryRecord> {
   const effectiveCue = cue ?? record.counters.last_cue_quality ?? 0
   const S =
     record.S * decayFactor(now - decayAnchor(record.time_meta, record.counters), config.score.decayTauDays) +
-    useGain(effectiveCue, record.arousal, config.score)
+    weight * useGain(effectiveCue, record.arousal, config.score)
   const tier = tierOf(S, config.tier)
   return {
     record: {
@@ -143,12 +143,13 @@ export function applyNodeUseEvent(
   now: number,
   config: Config,
   inspired = false,
+  weight = 1,
 ): SemanticNode {
   const counters = node.counters ?? zeroCounters()
   const effectiveCue = cue ?? counters.last_cue_quality ?? 0
   const S =
     node.S * decayFactor(now - decayAnchor(node.time_meta, node.counters), config.score.decayTauDays) +
-    nodeUseGain(effectiveCue, config.score)
+    weight * nodeUseGain(effectiveCue, config.score)
   return {
     ...node,
     S,
@@ -172,9 +173,9 @@ export function applyNodeSuppressEvent(node: SemanticNode, now: number, config: 
   return { ...node, S, counters: { ...counters, suppressed_count: counters.suppressed_count + 1, last_decay_at: now } }
 }
 
-/** 兜底衰减（情景记录，睡眠周期第 7 步批处理）：只影响分层、不重判。 */
-export function applyDecay(record: MemoryRecord, now: number, config: Config): MemoryRecord {
-  const S = record.S * decayFactor(now - decayAnchor(record.time_meta, record.counters), config.score.decayTauDays)
+/** 兜底衰减，可一并校正已经入账的增益；只调整 S 和分层，不重判。 */
+export function applyDecay(record: MemoryRecord, now: number, config: Config, adjustment = 0): MemoryRecord {
+  const S = record.S * decayFactor(now - decayAnchor(record.time_meta, record.counters), config.score.decayTauDays) + adjustment
   return {
     ...record,
     S,
@@ -184,9 +185,9 @@ export function applyDecay(record: MemoryRecord, now: number, config: Config): M
 }
 
 /** 兜底衰减（语义节点，睡眠周期第 7 步批处理）。 */
-export function applyNodeDecay(node: SemanticNode, now: number, config: Config): SemanticNode {
+export function applyNodeDecay(node: SemanticNode, now: number, config: Config, adjustment = 0): SemanticNode {
   const counters = node.counters ?? zeroCounters()
-  const S = node.S * decayFactor(now - decayAnchor(node.time_meta, node.counters), config.score.decayTauDays)
+  const S = node.S * decayFactor(now - decayAnchor(node.time_meta, node.counters), config.score.decayTauDays) + adjustment
   return { ...node, S, counters: { ...counters, last_decay_at: now } }
 }
 
@@ -208,6 +209,23 @@ export interface ScoreDeps {
   readonly log?: (msg: string) => void
 }
 
+/** 使用回执只保留原增益参数。后续检索和 M5 重判可能已改变 cue 或 arousal。 */
+export type ScoredUse = {
+  readonly id: string
+  readonly at: number
+  readonly cue: number
+  readonly weight: number
+  rating?: MessageFeedbackRating
+} & ({ readonly layer: 'episodic'; readonly arousal: number } | { readonly layer: 'semantic' })
+
+function inactive(item: MemoryRecord | SemanticNode): boolean {
+  return item.time_meta.invalid_at !== undefined || ('flags' in item ? item.flags.forgotten : item.forgotten) === true
+}
+
+export function feedbackWeight(rating?: MessageFeedbackRating): number {
+  return rating === 'positive' ? 1 : rating === 'negative' ? -1 : 0
+}
+
 export class ScoreKeeper {
   private readonly deps: ScoreDeps
 
@@ -219,31 +237,65 @@ export class ScoreKeeper {
    * 检索结果记账（§2.1/§2.2）：top = 使用事件、suppressed = 抑制事件，
    * 情景层与语义层都消费；软失效/缺记录静默跳过（检索与记账之间可能被推翻）。
    * `result.source === 'inspire'`（P3-4）时使用事件另计 inspired_count。
-   * fire-and-forget 调用方保证失败不上抛。
+   * 仅成功入账的展示项才有回执；落选项不能接受反馈。
    */
-  async recordRetrieval(result: RetrievalResult): Promise<void> {
+  async recordRetrieval(result: RetrievalResult): Promise<ScoredUse[]> {
+    const uses: ScoredUse[] = []
     const now = (this.deps.now ?? Date.now)()
     const inspired = result.source === 'inspire'
+    const weight = result.source === 'auto' ? this.deps.config.score.autoUseWeight ?? 0.5 : 1
     for (const winner of result.top) {
-      if (winner.item.layer === 'semantic') await this.useNode(winner, now, inspired)
-      else await this.useRecord(winner, now, inspired)
+      const use = winner.item.layer === 'semantic'
+        ? await this.useNode(winner, now, inspired, weight)
+        : await this.useRecord(winner, now, inspired, weight)
+      if (use) uses.push(use)
     }
     for (const loser of result.suppressed) {
       if (loser.item.layer === 'semantic') await this.suppressNode(loser, now)
       else await this.suppressRecord(loser, now)
     }
+    return uses
   }
 
-  private async useRecord(candidate: ScoredCandidate, now: number, inspired: boolean): Promise<void> {
+  /** 只改原使用增量的剩余值；不覆盖两次反馈之间的其他记账。由作用域队列串行调用。 */
+  async recordFeedback(uses: readonly ScoredUse[], rating: MessageFeedbackRating | undefined): Promise<void> {
+    const { store, config } = this.deps
+    const now = (this.deps.now ?? Date.now)()
+    for (const use of uses) {
+      if (rating === use.rating) continue
+      const delta = feedbackWeight(rating) - feedbackWeight(use.rating)
+      const weight = delta * use.weight * decayFactor(now - use.at, config.score.decayTauDays)
+      try {
+        if (use.layer === 'semantic') {
+          const node = store.getNode(use.id)
+          if (!node || inactive(node)) continue
+          const adjustment = weight * nodeUseGain(use.cue, config.score)
+          await store.putNode(applyNodeDecay(node, now, config, adjustment))
+        } else {
+          const record = store.get(use.id)
+          if (!record || inactive(record)) continue
+          const adjustment = weight * useGain(use.cue, use.arousal, config.score)
+          await store.updateRecord(use.id, (r) => applyDecay(r, now, config, adjustment))
+        }
+        use.rating = rating
+      } catch (err) {
+        this.deps.log?.(`scoring: 反馈校正失败（${use.id}）：${String(err)}`)
+      }
+    }
+  }
+
+  private async useRecord(candidate: ScoredCandidate, now: number, inspired: boolean, weight: number): Promise<ScoredUse | undefined> {
     try {
+      const record = this.deps.store.get(candidate.id)
+      if (record && inactive(record)) return
       let tierChanged = false
       const updated = await this.deps.store.updateRecord(candidate.id, (record) => {
-        if (record.time_meta.invalid_at !== undefined) return record // 已被推翻：不记账
-        const outcome = applyUseEvent(record, candidate.cue, now, this.deps.config, inspired)
+        const outcome = applyUseEvent(record, candidate.cue, now, this.deps.config, inspired, weight)
         tierChanged = outcome.tierChanged
         return outcome.record
       })
       if (tierChanged) await this.rejudge(updated)
+      return { id: updated.id, layer: 'episodic', at: now, weight, cue: updated.counters.last_cue_quality ?? 0, arousal: updated.arousal }
     } catch (err) {
       this.deps.log?.(`scoring: 使用事件记账失败（${candidate.id}）：${String(err)}`)
     }
@@ -251,9 +303,10 @@ export class ScoreKeeper {
 
   private async suppressRecord(candidate: ScoredCandidate, now: number): Promise<void> {
     try {
+      const record = this.deps.store.get(candidate.id)
+      if (record && inactive(record)) return
       let tierChanged = false
       const updated = await this.deps.store.updateRecord(candidate.id, (record) => {
-        if (record.time_meta.invalid_at !== undefined) return record
         const outcome = applySuppressEvent(record, now, this.deps.config)
         tierChanged = outcome.tierChanged
         return outcome.record
@@ -264,11 +317,13 @@ export class ScoreKeeper {
     }
   }
 
-  private async useNode(candidate: ScoredCandidate, now: number, inspired: boolean): Promise<void> {
+  private async useNode(candidate: ScoredCandidate, now: number, inspired: boolean, weight: number): Promise<ScoredUse | undefined> {
     try {
       const node = this.deps.store.getNode(candidate.id)
-      if (node === undefined || node.time_meta.invalid_at !== undefined) return
-      await this.deps.store.putNode(applyNodeUseEvent(node, candidate.cue, now, this.deps.config, inspired))
+      if (!node || inactive(node)) return
+      const updated = applyNodeUseEvent(node, candidate.cue, now, this.deps.config, inspired, weight)
+      await this.deps.store.putNode(updated)
+      return { id: updated.id, layer: 'semantic', at: now, weight, cue: updated.counters?.last_cue_quality ?? 0 }
     } catch (err) {
       this.deps.log?.(`scoring: 节点使用事件记账失败（${candidate.id}）：${String(err)}`)
     }
@@ -277,7 +332,7 @@ export class ScoreKeeper {
   private async suppressNode(candidate: ScoredCandidate, now: number): Promise<void> {
     try {
       const node = this.deps.store.getNode(candidate.id)
-      if (node === undefined || node.time_meta.invalid_at !== undefined) return
+      if (!node || inactive(node)) return
       await this.deps.store.putNode(applyNodeSuppressEvent(node, now, this.deps.config))
     } catch (err) {
       this.deps.log?.(`scoring: 节点抑制事件记账失败（${candidate.id}）：${String(err)}`)
@@ -290,7 +345,7 @@ export class ScoreKeeper {
    * （重判是增强信号，不能阻塞记账链）。
    */
   private async rejudge(record: MemoryRecord): Promise<void> {
-    if (record.time_meta.invalid_at !== undefined) return
+    if (inactive(record)) return
     try {
       const verdict = await judgeImportance(this.deps.llm, record.text)
       const beta = this.deps.config.score.rejudgeEma

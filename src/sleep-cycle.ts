@@ -28,6 +28,7 @@ import {
 } from './judges.js'
 import { cosine, mean, qaF1, sigmoid, zScore } from './metrics.js'
 import { applyDecay, applyNodeDecay } from './scoring.js'
+import { estimateTokens, redactSecrets } from './tokens.js'
 import type {
   EmbeddingProvider,
   InternalLlm,
@@ -96,33 +97,46 @@ function compareId(a: string, b: string): number {
  * 拒收，需新成员加入才值得重试，§2.3 第 3 步）。
  */
 export function buildClusters(pool: readonly MemoryRecord[], config: Config['sleep']): readonly Cluster[] {
-  const sorted = [...pool].sort((a, b) => compareId(a.id, b.id))
-  const parent = sorted.map((_, i) => i)
-  const find = (i: number): number => {
-    while (parent[i] !== i) {
-      parent[i] = parent[parent[i] ?? 0] ?? 0
-      i = parent[i] ?? 0
-    }
-    return i
-  }
-  const union = (a: number, b: number): void => {
-    parent[find(a)] = find(b)
-  }
-  for (let i = 0; i < sorted.length; i++) {
-    for (let j = i + 1; j < sorted.length; j++) {
-      if (cosine(sorted[i]!.embedding, sorted[j]!.embedding) >= config.clusterCos) union(i, j)
-    }
-  }
-  const components = new Map<number, MemoryRecord[]>()
-  for (const [i, record] of sorted.entries()) {
-    const root = find(i)
-    const bucket = components.get(root)
-    if (bucket === undefined) components.set(root, [record])
-    else bucket.push(record)
-  }
+  const records = new Map(pool.map((r) => [r.id, r]))
+  return scanClusters(records, new Set([...records.keys()].sort()), config, records.size)
+}
+
+/**
+ * 从待处理记录沿相似边扩展，旧记录也能成为邻居；每轮至多展开 batchSize 个顶点，
+ * 每顶点线性扫池一次。仅消费探完的分量：余量不足留到下轮，单簇大于整批则跳过，
+ * 绝不拿截断的成员列表做摘要、标记或归档。
+ */
+function scanClusters(
+  pool: ReadonlyMap<string, MemoryRecord>,
+  pending: Set<string>,
+  config: Config['sleep'],
+  batchSize: number,
+  priority?: string,
+): Cluster[] {
+  const visited = new Set<string>()
   const clusters: Cluster[] = []
-  for (const members of components.values()) {
-    if (members.length < config.clusterMinSize) continue
+  while (pending.size > 0 && visited.size < batchSize) {
+    const id = priority ?? pending.values().next().value!
+    priority = undefined
+    const members = [pool.get(id)!]
+    visited.add(id)
+    let overflow = false
+    for (let i = 0; i < members.length && !overflow; i++) {
+      const vector = members[i]!.embedding
+      for (const other of pool.values()) {
+        if (visited.has(other.id) || cosine(vector, other.embedding) < config.clusterCos) continue
+        if (visited.size === batchSize) {
+          overflow = true
+          break
+        }
+        members.push(other)
+        visited.add(other.id)
+      }
+    }
+    if (overflow && members.length < batchSize) break
+    for (const member of members) pending.delete(member.id)
+    if (overflow || members.length < config.clusterMinSize || members.every((m) => m.flags.incompressible)) continue
+    members.sort((a, b) => compareId(a.id, b.id))
     // 平均 pairwise 余弦取分量内全部 C(n,2) 对（含低于边阈值的对，链式传导由此拦截）
     let sum = 0
     let pairs = 0
@@ -134,22 +148,21 @@ export function buildClusters(pool: readonly MemoryRecord[], config: Config['sle
     }
     const meanPairwiseCos = sum / pairs
     if (meanPairwiseCos < config.clusterCos) continue
-    if (!members.some((m) => m.flags.incompressible !== true)) continue
     clusters.push({ members, meanPairwiseCos })
   }
-  return clusters.sort((a, b) => compareId(a.members[0]!.id, b.members[0]!.id))
+  return clusters
 }
 
 // ---- M4 con（§3.4） ----
 
 /** 对语义网络的峰值余弦；平局取 id 字典序最小者（确定性）。 */
 function maxNodeCos(vector: readonly number[], nodes: readonly SemanticNode[]): { cos: number; node: SemanticNode } {
-  const sorted = [...nodes].sort((a, b) => compareId(a.id, b.id))
-  let best = sorted[0]!
+  let best = nodes[0]!
   let bestCos = cosine(vector, best.embedding)
-  for (const node of sorted.slice(1)) {
+  for (let i = 1; i < nodes.length; i++) {
+    const node = nodes[i]!
     const cos = cosine(vector, node.embedding)
-    if (cos > bestCos) {
+    if (cos > bestCos || (cos === bestCos && compareId(node.id, best.id) < 0)) {
       bestCos = cos
       best = node
     }
@@ -232,58 +245,130 @@ export interface SleepDeps {
   readonly log?: (msg: string) => void
 }
 
+class BudgetExhausted extends Error {}
+
+/** 在 completeJson 的重试循环内逐次结算，包括无效 JSON 和调用失败时已发出的输入。 */
+class SleepBudget implements InternalLlm {
+  constructor(private readonly llm: InternalLlm, public remaining: number) {}
+
+  async complete(system: string, user: string, signal?: AbortSignal): Promise<string> {
+    const input = estimateTokens(system) + estimateTokens(user)
+    if (input >= this.remaining) throw new BudgetExhausted()
+    this.remaining -= input
+    const reply = await this.llm.complete(system, user, signal, this.remaining)
+    this.remaining -= estimateTokens(reply)
+    if (this.remaining < 0) throw new BudgetExhausted()
+    return reply
+  }
+}
+
+/** FIFO 的队尾永远在尚未轮到的旧项之后；不依赖数组偏移，删除和连续追加都不跳项。 */
+function rotate(queue: Set<string>, count: number): string[] {
+  const batch: string[] = []
+  for (const id of queue) {
+    if (batch.length >= count) break
+    batch.push(id)
+  }
+  for (const id of batch) {
+    queue.delete(id)
+    queue.add(id)
+  }
+  return batch
+}
+
 export class SleepCycle {
   private readonly deps: SleepDeps
+  private readonly pending = new Set<string>()
+  private readonly records = new Set<string>()
+  private readonly nodes = new Set<string>()
+  private preferFresh = true
+  private probes?: readonly (readonly number[])[]
 
   constructor(deps: SleepDeps) {
     this.deps = deps
   }
 
-  /**
-   * 执行一个完整周期。单簇失败不中断整轮（signal 中止除外）；统计刷新
-   * （第 7 步）总是执行——即使本轮无簇可压缩，新写入也漂移了邻域统计
-   * （§3.2/§3.3 的"夜间刷新"）。
-   */
+  /** 同一工作区复用实例。队列仅保留 id；重启从当前有效池按批重建。 */
   async run(signal?: AbortSignal): Promise<SleepOutcome> {
-    const { config } = this.deps
-    // 聚类池 = 有效未压缩情景记忆；按 id 序保证确定性
-    const pool = this.deps.store
-      .validMemories()
-      .filter((r) => r.flags.compressed_into === undefined)
-      .sort((a, b) => compareId(a.id, b.id))
-    const clusters = buildClusters(pool, config.sleep)
-
-    let probeVectors: readonly (readonly number[])[] = []
-    const outcomes: SleepClusterOutcome[] = []
-    if (clusters.length > 0) {
-      const embedded = await this.deps.embedding.embed(M6_PROBES, signal)
-      probeVectors = embedded
+    signal?.throwIfAborted()
+    const { config, store } = this.deps
+    const batchSize = config.sleep.batchSize ?? 128
+    const budget = new SleepBudget(this.deps.llm, config.sleep.maxTokens ?? 8192)
+    const pool = new Map<string, MemoryRecord>()
+    for (const r of store.validMemories()) {
+      if (r.flags?.compressed_into === undefined) pool.set(r.id, r)
     }
-    for (const cluster of clusters) {
-      try {
-        outcomes.push(await this.processCluster(cluster, pool, probeVectors, signal))
-      } catch (err) {
-        if (signal?.aborted) throw err
-        this.deps.log?.(`sleep-cycle: 簇处理失败（${cluster.members[0]!.id} 等 ${cluster.members.length} 条）：${String(err)}`)
+    for (const id of this.records) {
+      if (!pool.has(id)) {
+        this.records.delete(id)
+        this.pending.delete(id)
       }
     }
 
-    // 第 7 步：兜底衰减（§2.1，P2）+ 刷新 r_m / red（留情景层者）与节点 r_m
-    // （检索宇宙内）。衰减只作用于仍在检索宇宙的记录/节点（软失效与已压缩
-    // 归档者的 S 是惰性值，不参与分层）；衰减引起的层级跃迁不触发 M5 重判。
-    const now = this.deps.now ?? Date.now
-    const remaining = this.deps.store
-      .validMemories()
-      .filter((r) => r.flags.compressed_into === undefined)
-    for (const record of remaining) {
-      await this.deps.store.updateRecord(record.id, (r) => applyDecay(r, now(), this.deps.config))
-      await this.deps.store.refreshNeighborhood(record.id, config.retrieval.cslsK)
+    // 新写入无需等整个历史池处理完；有积压时隔轮让 FIFO 队首先行，避免饥饿。
+    const backlog = this.pending.size > 0
+    let fresh: string | undefined
+    for (const id of pool.keys()) {
+      if (this.records.has(id)) continue
+      this.records.add(id)
+      this.pending.add(id)
+      fresh ??= id
     }
-    const refreshedNodes: string[] = []
-    for (const node of this.deps.store.validNodes()) {
-      await this.deps.store.putNode(applyNodeDecay(node, now(), this.deps.config))
-      await this.deps.store.refreshNodeNeighborhood(node.id, config.retrieval.cslsK)
-      refreshedNodes.push(node.id)
+    const priority = backlog && this.preferFresh ? fresh : undefined
+    this.preferFresh = priority === undefined
+    const clusters = scanClusters(pool, this.pending, config.sleep, batchSize, priority)
+    if (!backlog) clusters.sort((a, b) => compareId(a.members[0]!.id, b.members[0]!.id))
+    const outcomes: SleepClusterOutcome[] = []
+    if (clusters.length > 0) {
+      // M4 / M6 共享本轮最近一批的基线，避免每簇重复扫描整个历史池。
+      const baseline = [...pool.values()]
+      if (baseline.length > batchSize) {
+        baseline.sort((a, b) => b.time_meta.created_at - a.time_meta.created_at || compareId(a.id, b.id))
+        baseline.length = batchSize
+      }
+      // 先入队再处理：中止不遗失后续簇；有消耗但中途失败的簇排到未获预算者之后。
+      for (const cluster of clusters) this.pending.add(cluster.members[0]!.id)
+      for (const cluster of clusters) {
+        if (budget.remaining <= 0) break
+        const id = cluster.members[0]!.id
+        const before = budget.remaining
+        try {
+          const result = await this.processCluster(cluster, baseline, budget, signal)
+          outcomes.push(result)
+          this.pending.delete(id)
+          if (result.nodeId !== undefined) {
+            for (const member of result.members) this.records.delete(member)
+          }
+        } catch (err) {
+          if (signal?.aborted) throw err
+          if (before !== budget.remaining) {
+            this.pending.delete(id)
+            this.pending.add(id)
+          }
+          if (!(err instanceof BudgetExhausted)) {
+            this.deps.log?.(`sleep-cycle: 簇处理失败（${redactSecrets(id)} 等 ${cluster.members.length} 条）`)
+          }
+        }
+      }
+    }
+
+    // 统计刷新和衰减共用同一批。两层各保留半批，空余名额可给另一层。
+    const nodes = new Map<string, SemanticNode>()
+    for (const node of store.validNodes()) nodes.set(node.id, node)
+    for (const id of this.nodes) if (!nodes.has(id)) this.nodes.delete(id)
+    for (const id of nodes.keys()) this.nodes.add(id)
+    const now = this.deps.now ?? Date.now
+    const remaining = rotate(this.records, Math.max(Math.ceil(batchSize / 2), batchSize - nodes.size))
+    const refreshedNodes = rotate(this.nodes, batchSize - remaining.length)
+    for (const id of remaining) {
+      signal?.throwIfAborted()
+      await store.updateRecord(id, (r) => applyDecay(r, now(), config))
+      await store.refreshNeighborhood(id, config.retrieval.cslsK)
+    }
+    for (const id of refreshedNodes) {
+      signal?.throwIfAborted()
+      await store.putNode(applyNodeDecay(nodes.get(id)!, now(), config))
+      await store.refreshNodeNeighborhood(id, config.retrieval.cslsK)
     }
 
     return {
@@ -302,7 +387,7 @@ export class SleepCycle {
   private async processCluster(
     cluster: Cluster,
     pool: readonly MemoryRecord[],
-    probeVectors: readonly (readonly number[])[],
+    llm: InternalLlm,
     signal?: AbortSignal,
   ): Promise<SleepClusterOutcome> {
     const { config } = this.deps
@@ -314,7 +399,9 @@ export class SleepCycle {
     const memberMeanImp = mean(members.map((m) => m.imp))
 
     // 第 2 步：gist 抽取
-    const gist = await extractGist(this.deps.llm, members.map((m) => m.text), signal)
+    const texts = members.map((m) => redactSecrets(m.text))
+    const gist = redactSecrets(await extractGist(llm, texts, signal))
+    this.probes ??= await this.deps.embedding.embed(M6_PROBES, signal)
     const gistVectors = await this.deps.embedding.embed([gist], signal)
     const gistVector = gistVectors[0]
     if (gistVector === undefined) {
@@ -322,13 +409,13 @@ export class SleepCycle {
     }
 
     // M6 epi（纯计算，先算好供所有分支报告）：gist 的语义化进度，§3.6
-    const gistEpi = gistEpiScore(gist, gistVector, pool, probeVectors)
+    const gistEpi = gistEpiScore(gist, gistVector, pool, this.probes)
 
     // 第 3 步：QA 闸门 —— 从簇生成 QA 对，仅以 gist 作答，平均 F1 达标才放行
-    const pairs = await generateQaPairs(this.deps.llm, members.map((m) => m.text), cfg.qaPairCount, signal)
+    const pairs = await generateQaPairs(llm, texts, cfg.qaPairCount, signal)
     const f1s: number[] = []
     for (const pair of pairs) {
-      const answer = await answerFromGist(this.deps.llm, gist, pair.question, signal)
+      const answer = await answerFromGist(llm, gist, pair.question, signal)
       f1s.push(qaF1(pair.answer, answer))
     }
     const qaMean = f1s.length === 0 ? 0 : mean(f1s)
@@ -354,7 +441,7 @@ export class SleepCycle {
     const { con, attachTo } = conAgainstBaseline(gistVector, nodes, pool, cfg.conWindow)
     if (con > cfg.conAttachSigma) {
       // 挂入需 LLM 兼容性复核（§3.4 表第 1 行）；不兼容 → 留情景层等下轮
-      const compatible = await judgeNodeCompatibility(this.deps.llm, gist, attachTo.gist, signal)
+      const compatible = await judgeNodeCompatibility(llm, gist, attachTo.gist, signal)
       if (compatible) {
         await this.deps.store.putNode({
           ...attachTo,

@@ -9,6 +9,7 @@ const embedConfig = (over: Partial<EmbeddingConfig> = {}): EmbeddingConfig => ({
   model: '',
   apiKey: '',
   timeoutMs: 5_000,
+  maxInputTokens: 2048,
   dimensions: 64,
   batchSize: 2,
   ...over,
@@ -20,6 +21,7 @@ const rerankConfig = (over: Partial<HttpModelConfig> = {}): HttpModelConfig => (
   model: '',
   apiKey: '',
   timeoutMs: 5_000,
+  maxInputTokens: 2048,
   ...over,
 })
 
@@ -55,6 +57,44 @@ describe('deterministic 重排', () => {
     expect(scores[0]).toBeCloseTo(1, 10)
     expect(scores[1]).toBeCloseTo(0.5, 6) // 正交 → (0+1)/2
     expect(await reranker.rerank('q', [])).toEqual([])
+  })
+})
+
+describe('单条输入预算与脱敏', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('deterministic 嵌入与重排都限制输入，后者独立处理查询及每个文档', async () => {
+    const embedding = createEmbeddingProvider(embedConfig({ maxInputTokens: 4 }))
+    const [a, b] = await embedding.embed(['hello world! skipped', 'hello world!'])
+    expect(a).toEqual(b)
+    const spy = vi.spyOn(embedding, 'embed')
+    const reranker = createRerankerProvider(rerankConfig({ maxInputTokens: 4 }), embedding)
+    await reranker.rerank('这是查询长尾', ['短', 'sk-abcdefghijklmno'])
+    expect(spy.mock.calls[0]![0]).toEqual(['这是查询', '短', '[REDACTED]'])
+  })
+
+  it('HTTP 请求先脱敏后截断，分批嵌入与重排各自使用自己的预算', async () => {
+    const bodies: unknown[] = []
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body))
+      bodies.push(body)
+      return Response.json(body.input
+        ? { data: [{ embedding: [1] }] }
+        : { results: [{ index: 0, relevance_score: 1 }] })
+    })
+    const embedding = createEmbeddingProvider(embedConfig({
+      mode: 'http', endpoint: 'https://emb.test', batchSize: 1, maxInputTokens: 3,
+    }))
+    await embedding.embed(['一二三四', 'sk-abcdefghijklmno'])
+    const reranker = createRerankerProvider(rerankConfig({
+      mode: 'http', endpoint: 'https://rr.test', maxInputTokens: 4,
+    }), embedding)
+    await reranker.rerank('Bearer confidential', ['文档甲乙丙', 'ghp_abcdefghijkl'])
+    expect(bodies).toEqual([
+      { model: '', input: ['一二三'] },
+      { model: '', input: ['[REDACTED'] },
+      { model: '', query: '[REDACTED]', documents: ['文档甲乙', '[REDACTED]'], top_n: 2 },
+    ])
   })
 })
 

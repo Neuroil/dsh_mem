@@ -12,6 +12,8 @@ export interface HttpModelConfig {
   model: string
   apiKey: string
   timeoutMs: number
+  /** Per-text budget for embedding and reranking requests. */
+  maxInputTokens: number
 }
 
 export interface EmbeddingConfig extends HttpModelConfig {
@@ -26,9 +28,11 @@ export interface JudgeLlmConfig {
   model: string
   temperature: number
   maxTokens: number
+  reasoningEffort: 'off' | 'low' | 'high' | 'max' | 'provider'
 }
 
 export interface WriteConfig {
+  maxInputTokens: number
   /** Message window for candidate extraction, Mem0 uses m=10. */
   messageWindow: number
   /** Upper bound of extracted candidates per turn. */
@@ -77,6 +81,8 @@ export interface TierConfig {
 export interface ScoreConfig {
   /** 成功使用增益 α（§2.1：S ← S + α·(1 + cue_quality)，经 arousal 乘法门）。 */
   useGain: number
+  /** 自动展示不等同于主动查阅，按此比例折算增益。 */
+  autoUseWeight: number
   /** 抑制事件惩罚 ε（§2.1：S ← S − ε，每查询至多计一次）。 */
   suppressPenalty: number
   /** 兜底衰减时间常数 τ（天；§2.1 S ← S·e^(−1/τ) 每日，只影响分层、永不删除）。 */
@@ -88,6 +94,8 @@ export interface ScoreConfig {
 /** 离线巩固周期（"睡眠"，设计 §2.3/§5.3）。 */
 export interface SleepConfig {
   enabled: boolean
+  maxTokens: number
+  batchSize: number
   /** 自上次睡眠后新写入记忆数达到该值时触发一次周期（turn/end 信号门控，§5.3）。 */
   minNewMemories: number
   /** 聚类边阈值兼簇内平均 pairwise 余弦下限（§3.3 压缩触发 0.75）。 */
@@ -115,6 +123,8 @@ export interface SleepConfig {
 export interface SectionConfig {
   enabled: boolean
   maxMemories: number
+  minRelevance: number
+  maxTokens: number
   header: string
 }
 
@@ -218,6 +228,7 @@ const httpModel = (defaults: { endpoint: string; model: string; timeoutMs: numbe
     model: Schema.string().default(defaults.model),
     apiKey: Schema.string().default(''),
     timeoutMs: Schema.number().min(100).default(defaults.timeoutMs),
+    maxInputTokens: Schema.natural().min(1).default(2048),
   })
 
 /**
@@ -243,6 +254,7 @@ export const Config: Schema<Config> = Schema.object({
     model: Schema.string().default('BAAI/bge-m3'),
     apiKey: Schema.string().default(''),
     timeoutMs: Schema.number().min(100).default(30_000),
+    maxInputTokens: Schema.natural().min(1).default(2048),
     dimensions: Schema.natural().min(1).default(1024),
     batchSize: Schema.natural().min(1).default(32),
   }).default({
@@ -251,6 +263,7 @@ export const Config: Schema<Config> = Schema.object({
     model: 'BAAI/bge-m3',
     apiKey: '',
     timeoutMs: 30_000,
+    maxInputTokens: 2048,
     dimensions: 1024,
     batchSize: 32,
   }),
@@ -265,6 +278,7 @@ export const Config: Schema<Config> = Schema.object({
     model: 'BAAI/bge-reranker-v2-m3',
     apiKey: '',
     timeoutMs: 30_000,
+    maxInputTokens: 2048,
   }),
 
   // Internal LLM calls (M5 scoring, contradiction, extraction) always go
@@ -274,15 +288,18 @@ export const Config: Schema<Config> = Schema.object({
     model: Schema.string().default('deepseek-chat'),
     temperature: Schema.number().min(0).max(2).default(0),
     maxTokens: Schema.natural().default(2048),
-  }).default({ provider: 'deepseek', model: 'deepseek-chat', temperature: 0, maxTokens: 2048 }),
+    reasoningEffort: Schema.union(['off', 'low', 'high', 'max', 'provider'] as const).default('off'),
+  }).default({ provider: 'deepseek', model: 'deepseek-chat', temperature: 0, maxTokens: 2048, reasoningEffort: 'off' }),
 
   write: Schema.object({
+    maxInputTokens: Schema.natural().min(1).default(4096),
     messageWindow: Schema.natural().min(1).default(10),
     maxCandidates: Schema.natural().min(1).default(8),
     minImportance: Schema.number().min(1).max(10).default(3),
     contradictionTopK: Schema.natural().min(1).default(5),
     contradictionMinCos: Schema.percent().default(0.8),
   }).default({
+    maxInputTokens: 4096,
     messageWindow: 10,
     maxCandidates: 8,
     minImportance: 3,
@@ -326,14 +343,17 @@ export const Config: Schema<Config> = Schema.object({
   // 支柱一 S 完整动态（§2.1，P2）
   score: Schema.object({
     useGain: Schema.number().min(0).default(0.5),
+    autoUseWeight: Schema.percent().default(0.5),
     suppressPenalty: Schema.number().min(0).default(0.05),
     decayTauDays: Schema.number().min(1).default(180),
     rejudgeEma: Schema.percent().default(0.5),
-  }).default({ useGain: 0.5, suppressPenalty: 0.05, decayTauDays: 180, rejudgeEma: 0.5 }),
+  }).default({ useGain: 0.5, autoUseWeight: 0.5, suppressPenalty: 0.05, decayTauDays: 180, rejudgeEma: 0.5 }),
 
   // 离线巩固周期（§2.3/§5.3）：turn/end 信号触发，批处理在空闲期执行
   sleep: Schema.object({
     enabled: Schema.boolean().default(true),
+    maxTokens: Schema.natural().min(1).default(8192),
+    batchSize: Schema.natural().min(2).default(128),
     minNewMemories: Schema.natural().min(1).default(10),
     clusterCos: Schema.percent().default(0.75),
     clusterMinSize: Schema.natural().min(2).default(3),
@@ -347,6 +367,8 @@ export const Config: Schema<Config> = Schema.object({
     attachGain: Schema.number().min(0).default(0.5),
   }).default({
     enabled: true,
+    maxTokens: 8192,
+    batchSize: 128,
     minNewMemories: 10,
     clusterCos: 0.75,
     clusterMinSize: 3,
@@ -363,8 +385,13 @@ export const Config: Schema<Config> = Schema.object({
   section: Schema.object({
     enabled: Schema.boolean().default(true),
     maxMemories: Schema.natural().min(1).default(5),
+    minRelevance: Schema.percent().default(0.55),
+    maxTokens: Schema.natural().min(1).default(384),
     header: Schema.string().default('Relevant long-term memories (semantic retrieval; recency was not a factor):'),
-  }).default({ enabled: true, maxMemories: 5, header: 'Relevant long-term memories (semantic retrieval; recency was not a factor):' }),
+  }).default({
+    enabled: true, maxMemories: 5, minRelevance: 0.55, maxTokens: 384,
+    header: 'Relevant long-term memories (semantic retrieval; recency was not a factor):',
+  }),
 
   tool: Schema.object({
     enabled: Schema.boolean().default(true),

@@ -1,6 +1,6 @@
 /**
- * 写入路径（设计 §5.1 + §2.5 完整版）：turn/end 批量抽取候选，或 memory_add
- * 直接提供一条陈述。两者共用嵌入 → M5 判分 → ANN 近邻
+ * 写入路径（设计 §5.1 + §2.5 完整版）：turn/end 批量抽取并判分，或
+ * memory_add / memory_update 提供陈述、单独判分。共用嵌入 → ANN 近邻
  * （有效记录含已压缩者 + 有效语义节点）→ 矛盾判定（时间重叠才软失效；
  * 目标可以是语义节点）→ S 初始化为 imp → 落库并刷新 r_m / red 邻域统计。
  */
@@ -13,21 +13,24 @@ import {
   judgeImportance,
   type TurnMessage,
 } from './judges.js'
+import { redactSecrets } from './tokens.js'
 import type {
   EmbeddingProvider, ImportanceVerdict, InternalLlm, MemoryOrigin, MemoryRecord, MemoryTier, SemanticNode,
 } from './types.js'
 
+type Replacement = { id: string; layer: 'episodic' | 'semantic' }
+
 /** 存储层最小依赖（由 MemoryStore 结构满足；窄接口保持可测）。 */
 export interface MemoryStoreLike {
+  get(id: string): MemoryRecord | undefined
+  getNode(id: string): SemanticNode | undefined
   validMemories(): readonly MemoryRecord[]
+  validNodes(): readonly SemanticNode[]
   /** 同步签名：底层 VectorIndex 是同步精确 kNN（与 MemoryStore.similar 一致）。 */
   similar(vector: readonly number[], k: number): readonly { id: string; cos: number; record: MemoryRecord }[]
   /** 有效语义节点近邻（支柱五完整版：gist 也可被新记忆推翻）。 */
   similarNodes(vector: readonly number[], k: number): readonly { id: string; cos: number; node: SemanticNode }[]
-  putRecord(record: MemoryRecord): Promise<void>
-  softInvalidate(id: string, supersededBy: string, at: number): Promise<void>
-  /** 语义节点软失效（幂等，§2.5 完整版）。 */
-  softInvalidateNode(id: string, supersededBy: string, at: number): Promise<void>
+  commitRecord(record: MemoryRecord, supersedes?: Replacement): Promise<void>
   refreshNeighborhood(id: string, k: number): Promise<{ r_m: number; red: number }>
 }
 
@@ -63,69 +66,131 @@ export interface WritePipelineDeps {
 
 export class WritePipeline {
   private readonly deps: WritePipelineDeps
+  private tail: Promise<void> = Promise.resolve()
 
   constructor(deps: WritePipelineDeps) {
     this.deps = deps
   }
 
-  /** 模型已选定要保存的事实：不再抽取或按自动抽取阈值丢弃，M5 仍决定初始分层。 */
-  async add(text: string, origin?: MemoryOrigin, signal?: AbortSignal): Promise<{ added: boolean; id: string }> {
-    const existing = this.deps.store.validMemories().find((record) => record.text === text)
-    if (existing) return { added: false, id: existing.id }
-
-    const [vector] = await this.deps.embedding.embed([text], signal)
-    if (!vector) throw new Error('memory_add: embedding provider returned no vector')
-    const verdict = await judgeImportance(this.deps.llm, text, signal)
-    const result = await this.writeCandidate(text, vector, verdict, origin, signal)
-    return 'duplicateId' in result
-      ? { added: false, id: result.duplicateId }
-      : { added: true, id: result.record.id }
+  /** 判重、判定和提交是一次读改写；失败只影响当前调用，不能阻塞后续写入。 */
+  private serialize<T>(write: () => Promise<T>): Promise<T> {
+    const result = this.tail.then(write)
+    this.tail = result.then(() => undefined, () => undefined)
+    return result
   }
 
-  async processTurn(
+  /** 模型已选定要保存的事实：不再抽取或按自动抽取阈值丢弃，M5 仍决定初始分层。 */
+  add(text: string, origin?: MemoryOrigin, signal?: AbortSignal): Promise<{ added: boolean; id: string }> {
+    return this.serialize(async () => {
+      const result = await this.saveExplicit(text.trim(), origin, signal)
+      return 'duplicateId' in result
+        ? { added: false, id: result.duplicateId }
+        : { added: true, id: result.record.id }
+    })
+  }
+
+  /** 显式修订总是新建一条，保留旧版本的历史视图；不得连带替换其他近邻。 */
+  update(
+    id: string,
+    text: string,
+    origin?: MemoryOrigin,
+    signal?: AbortSignal,
+  ): Promise<{ updated: boolean; id?: string; error?: string }> {
+    return this.serialize(async () => {
+      signal?.throwIfAborted()
+      const { store } = this.deps
+      const record = store.get(id)
+      const node = record ? undefined : store.getNode(id)
+      if (record
+        ? record.time_meta.invalid_at !== undefined || record.flags?.forgotten || record.flags?.compressed_into !== undefined
+        : !node || node.time_meta.invalid_at !== undefined || node.forgotten) {
+        return { updated: false, error: 'Memory not found or no longer current' }
+      }
+      const target: Replacement = { id, layer: record ? 'episodic' : 'semantic' }
+      try {
+        const result = await this.saveExplicit(text.trim(), origin, signal, target)
+        if ('duplicateId' in result) {
+          return { updated: false, id: result.duplicateId, error: 'Memory already exists' }
+        }
+        return { updated: true, id: result.record.id }
+      } catch (err) {
+        if (signal?.aborted) throw err
+        return { updated: false, error: 'Could not update memory' }
+      }
+    })
+  }
+
+  private async saveExplicit(text: string, origin?: MemoryOrigin, signal?: AbortSignal, target?: Replacement) {
+    signal?.throwIfAborted()
+    if (!text || redactSecrets(text) !== text || text.includes('[REDACTED]')) {
+      throw new Error('A non-empty memory without sensitive content is required')
+    }
+    const { store, embedding, llm } = this.deps
+    const existing = store.validMemories().find((record) => record.text === text)
+      ?? store.validNodes().find((node) => node.gist === text)
+    if (existing) return { duplicateId: existing.id }
+
+    const [vector] = await embedding.embed([text], signal)
+    if (!vector) throw new Error('Embedding provider returned no vector')
+    const verdict = await judgeImportance(llm, text, signal)
+    const source = target ? 'update' : 'add'
+    return this.writeCandidate(text, vector, verdict, origin && { ...origin, source }, signal, target)
+  }
+
+  processTurn(
     sessionId: string,
     turn: number,
     messages: readonly TurnMessage[],
     signal?: AbortSignal,
+    alreadyHandled: readonly string[] = [],
+    omitted: readonly string[] = [],
+  ): Promise<WriteOutcome> {
+    return this.serialize(() => this.writeTurn(sessionId, turn, messages, signal, alreadyHandled, omitted))
+  }
+
+  private async writeTurn(
+    sessionId: string,
+    turn: number,
+    messages: readonly TurnMessage[],
+    signal: AbortSignal | undefined,
+    alreadyHandled: readonly string[],
+    omitted: readonly string[],
   ): Promise<WriteOutcome> {
     const { config } = this.deps
     const written: MemoryRecord[] = []
     const superseded: { id: string; by: string }[] = []
     let dropped = 0
 
-    const window = messages.slice(-config.write.messageWindow)
-    const extraction = await extractCandidates(this.deps.llm, window, config.write, signal)
-
-    // 与库中已有记忆文本完全相同的候选走 NOOP（§2.5 重复→合并）；候选内去重
-    const existingTexts = new Set(this.deps.store.validMemories().map((record) => record.text))
-    const seen = new Set<string>()
-    const fresh = extraction.candidates.filter((text) => {
-      if (existingTexts.has(text) || seen.has(text)) return false
-      seen.add(text)
-      return true
+    signal?.throwIfAborted()
+    const extraction = await extractCandidates(this.deps.llm, messages, config.write, signal, alreadyHandled, omitted)
+    const existing = new Set<string>()
+    if (extraction.candidates.length) {
+      for (const record of this.deps.store.validMemories()) existing.add(record.text)
+      for (const node of this.deps.store.validNodes()) existing.add(node.gist)
+    }
+    const fresh = extraction.candidates.filter(({ text, importance }) => {
+      if (existing.has(text)) return false
+      if (importance >= config.write.minImportance) return true
+      dropped++
+      return false
     })
     if (fresh.length === 0) {
       return { turn, written, superseded, dropped, ...(extraction.turnMood !== undefined ? { turnMood: extraction.turnMood } : {}) }
     }
 
     // 嵌入一次批量完成（§5.4 写入成本行）
-    const vectors = await this.deps.embedding.embed(fresh, signal)
+    const vectors = await this.deps.embedding.embed(fresh.map(({ text }) => text), signal)
 
-    for (const [i, text] of fresh.entries()) {
+    for (const [i, candidate] of fresh.entries()) {
+      signal?.throwIfAborted()
       const vector = vectors[i]
       if (!vector) {
         dropped++
         continue
       }
       try {
-        const verdict = await judgeImportance(this.deps.llm, text, signal)
-        if (verdict.importance < config.write.minImportance) {
-          dropped++
-          continue
-        }
-
-        const origin = { session_id: sessionId, turn, seq: i }
-        const result = await this.writeCandidate(text, vector, verdict, origin, signal)
+        const origin: MemoryOrigin = { session_id: sessionId, turn, seq: i, source: 'turn' }
+        const result = await this.writeCandidate(candidate.text, vector, candidate, origin, signal)
         if ('duplicateId' in result) {
           dropped++
           continue
@@ -138,7 +203,7 @@ export class WritePipeline {
         // 单条失败不中断整轮（§5.1）；signal 中止则原样上抛
         if (signal?.aborted) throw err
         dropped++
-        this.deps.log?.(`write-path: 候选写入失败（${text.slice(0, 40)}…）：${String(err)}`)
+        this.deps.log?.(`write-path: 候选 #${i} 写入失败`)
       }
     }
 
@@ -151,13 +216,16 @@ export class WritePipeline {
     verdict: ImportanceVerdict,
     origin: MemoryOrigin | undefined,
     signal?: AbortSignal,
+    target?: Replacement,
   ): Promise<{ record: MemoryRecord; supersededId?: string } | { duplicateId: string }> {
     const { config, store, llm, now = Date.now } = this.deps
     // 记录（含已压缩归档者）在前、语义节点在后，确定性有序。
-    const neighborRecords = store.similar(vector, config.write.contradictionTopK)
-      .filter((n) => n.cos >= config.write.contradictionMinCos)
-    const neighborNodes = store.similarNodes(vector, config.write.contradictionTopK)
-      .filter((n) => n.cos >= config.write.contradictionMinCos)
+    // 修订时，旧版本不参与判重，也不占用其他近邻的名额。
+    const k = config.write.contradictionTopK
+    const neighborRecords = store.similar(vector, target?.layer === 'episodic' ? k + 1 : k)
+      .filter((n) => n.id !== target?.id && n.cos >= config.write.contradictionMinCos).slice(0, k)
+    const neighborNodes = store.similarNodes(vector, target?.layer === 'semantic' ? k + 1 : k)
+      .filter((n) => n.id !== target?.id && n.cos >= config.write.contradictionMinCos).slice(0, k)
     const neighbors = [
       ...neighborRecords.map((n) => ({ id: n.id, text: n.record.text })),
       ...neighborNodes.map((n) => ({ id: n.id, text: n.node.gist })),
@@ -188,16 +256,16 @@ export class WritePipeline {
       ...(origin !== undefined ? { origin } : {}),
     }
 
-    // 不同时期的陈述都可为真：只有时间重叠的矛盾才软失效旧记忆。
-    let supersededId: string | undefined
-    if (judgment?.verdict === 'contradicts' && judgment.temporal !== 'disjoint') {
-      supersededId = judgment.againstId
-      if (neighborNodes.some((n) => n.id === supersededId)) {
-        await store.softInvalidateNode(supersededId, id, createdAt)
-      } else {
-        await store.softInvalidate(supersededId, id, createdAt)
+    // 显式目标优先；自动判定仅在有效时间重叠时替换。
+    let supersedes = target
+    if (!supersedes && judgment?.verdict === 'contradicts' && judgment.temporal !== 'disjoint') {
+      supersedes = {
+        id: judgment.againstId,
+        layer: neighborNodes.some((n) => n.id === judgment.againstId) ? 'semantic' : 'episodic',
       }
-      record.links.push({ kind: 'supersedes', target: supersededId })
+    }
+    if (supersedes) {
+      record.links.push({ kind: 'supersedes', target: supersedes.id })
     } else if (judgment?.verdict === 'complements') {
       record.links.push({ kind: 'complements', target: judgment.againstId })
     }
@@ -210,8 +278,13 @@ export class WritePipeline {
         .map((n) => n.id),
     ]
     record.links = addRelatedCapped(record.links, relatedTargets, config.graph.maxDegree)
-    await store.putRecord(record)
-    await store.refreshNeighborhood(id, config.retrieval.cslsK)
-    return { record, supersededId }
+    await store.commitRecord(record, supersedes)
+    try {
+      await store.refreshNeighborhood(id, config.retrieval.cslsK)
+    } catch {
+      // 记忆已提交，派生统计刷新失败不能误报为写入失败。
+      this.deps.log?.('write-path: 写入后邻域刷新失败')
+    }
+    return { record, supersededId: supersedes?.id }
   }
 }

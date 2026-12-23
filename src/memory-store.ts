@@ -12,6 +12,7 @@
  * 二者不会出现"镜像有、介质无"的偏离。
  */
 import type { KvUnit, KvUnitDescriptor } from '@deepseek-ai/dsh-storage'
+import { redactSecrets } from './tokens.js'
 import { UNIT_NAME_RE } from './config.js'
 import type { Config } from './config.js'
 import type {
@@ -80,12 +81,12 @@ const RED_NEIGHBOR_TOP = 5
 
 /** 记录是否仍有效（§2.5）：time_meta.invalid_at 未设即有效；时间戳只是元数据。 */
 function isValidRecord(record: MemoryRecord): boolean {
-  return record.time_meta?.invalid_at === undefined
+  return !record.flags?.forgotten && record.time_meta?.invalid_at === undefined
 }
 
 /** 语义节点是否仍有效（§4.2 同款双时间戳语义）。 */
 function isValidNode(node: SemanticNode): boolean {
-  return node.time_meta?.invalid_at === undefined
+  return !node.forgotten && node.time_meta?.invalid_at === undefined
 }
 
 /** 记录/节点在时点 t 是否有效（时间旅行视图，§2.5 完整版）：valid_at ≤ t < invalid_at。 */
@@ -133,6 +134,18 @@ function meanCos(items: readonly { cos: number }[]): number {
   return sum / items.length
 }
 
+function retiredRecord(record: MemoryRecord, by: string, at: number): MemoryRecord {
+  return {
+    ...record,
+    time_meta: { ...record.time_meta, invalid_at: at },
+    flags: { ...record.flags, superseded_by: by },
+  }
+}
+
+function retiredNode(node: SemanticNode, by: string, at: number): SemanticNode {
+  return { ...node, time_meta: { ...node.time_meta, invalid_at: at }, superseded_by: by }
+}
+
 /**
  * 记忆库门面：内存镜像（Map）+ VectorIndex 同步 + KvUnit 持久化。
  *
@@ -176,7 +189,9 @@ export class MemoryStore {
         console.warn(`[dsh-mem] 跳过 episodic 表中不合规的记录：${key}`)
         continue
       }
-      records.set(record.id, record)
+      // 旧库也不能把明文凭据注入后续提示或发往重排服务。
+      const safeText = redactSecrets(record.text)
+      records.set(record.id, safeText === record.text ? record : { ...record, text: safeText })
     }
     const nodes = new Map<string, SemanticNode>()
     const semantic = snapshot.tables[TABLE_SEMANTIC] ?? {}
@@ -186,7 +201,27 @@ export class MemoryStore {
         console.warn(`[dsh-mem] 跳过 semantic 表中不合规的节点：${key}`)
         continue
       }
-      nodes.set(node.id, node)
+      const gist = redactSecrets(node.gist)
+      nodes.set(node.id, gist === node.gist ? node : { ...node, gist })
+    }
+    // KvUnit 仅保证单键原子性。新记录的 supersedes 边是持久提交凭据：
+    // 若进程在两次写入之间退出，重开时补齐旧版本的失效时间。
+    for (const record of records.values()) {
+      for (const link of record.links ?? []) {
+        if (link.kind !== 'supersedes' || link.target === record.id) continue
+        const previous = records.get(link.target)
+        const node = nodes.get(link.target)
+        const at = record.time_meta.valid_at
+        if (previous && isValidRecord(previous)) {
+          const retired = retiredRecord(previous, record.id, at)
+          await unit.putRecord(TABLE_EPISODIC, previous.id, retired)
+          records.set(previous.id, retired)
+        } else if (node && isValidNode(node)) {
+          const retired = retiredNode(node, record.id, at)
+          await unit.putRecord(TABLE_SEMANTIC, node.id, retired)
+          nodes.set(node.id, retired)
+        }
+      }
     }
     // 有效 episodic 记录（含已压缩）与有效语义节点入索引；软失效者排除（§2.5）
     for (const record of records.values()) {
@@ -262,6 +297,44 @@ export class MemoryStore {
     this.syncIndex(record)
   }
 
+  /** 在作用域写队列内调用。先确保持久化新值，两个写操作完成后再发布新值。 */
+  async commitRecord(
+    record: MemoryRecord,
+    supersedes?: { id: string; layer: 'episodic' | 'semantic' },
+  ): Promise<void> {
+    if (!supersedes) return this.putRecord(record)
+    this.assertOpen()
+    const { id, layer } = supersedes
+    if (id === record.id || !record.links.some(link => link.kind === 'supersedes' && link.target === id)) {
+      throw new Error('replacement requires a supersedes link to the old version')
+    }
+    await this.unit.putRecord(TABLE_EPISODIC, record.id, record)
+    try {
+      if (layer === 'episodic') await this.softInvalidate(id, record.id, record.time_meta.valid_at)
+      else await this.softInvalidateNode(id, record.id, record.time_meta.valid_at)
+    } catch (err) {
+      // 旧值未变：撤掉未发布的新记录。若介质继续故障，重开时按上面的规则恢复。
+      await this.unit.deleteRecord(TABLE_EPISODIC, record.id)
+      throw err
+    }
+    this.records.set(record.id, record)
+    this.syncIndex(record)
+  }
+
+  /** 逻辑遗忘指定 ID，包含历史视图。不会抹除介质和原会话日志。 */
+  async forget(id: string): Promise<string | undefined> {
+    this.assertOpen()
+    const record = this.records.get(id)
+    if (record && !record.flags?.forgotten) {
+      await this.updateRecord(id, r => ({ ...r, flags: { ...r.flags, forgotten: true } }))
+      return record.text
+    }
+    const node = this.nodes.get(id)
+    if (!node || node.forgotten) return undefined
+    await this.putNode({ ...node, forgotten: true })
+    return node.gist
+  }
+
   /**
    * 读改写：fn 作用于当前值，写回（先持久化后改内存镜像，与 KvUnit 契约一致）；
    * 记录不存在时抛 Error。返回写入后的记录。
@@ -290,11 +363,7 @@ export class MemoryStore {
     if (current === undefined) throw new Error(`memory not found: ${id}`)
     // 幂等：已软失效则保持首次的时间戳不变
     if (isValidRecord(current)) {
-      await this.updateRecord(id, (r) => ({
-        ...r,
-        time_meta: { ...r.time_meta, invalid_at: at },
-        flags: { ...r.flags, superseded_by: supersededBy },
-      }))
+      await this.updateRecord(id, r => retiredRecord(r, supersededBy, at))
     }
   }
 
@@ -370,7 +439,8 @@ export class MemoryStore {
   retrievableAt(t: number): readonly RetrievableItem[] {
     const items: RetrievableItem[] = []
     for (const record of this.records.values()) {
-      if (!validAt(record.time_meta, t)) continue
+      if (record.flags?.forgotten || !validAt(record.time_meta, t)) continue
+      if (record.flags?.compressed_into && this.nodes.get(record.flags.compressed_into)?.forgotten) continue
       const compressedAt = record.flags?.compressed_into !== undefined
         ? (record.time_meta.compressed_at ?? Number.NEGATIVE_INFINITY)
         : record.time_meta.compressed_at
@@ -378,7 +448,7 @@ export class MemoryStore {
       items.push(this.toRetrievableRecord(record))
     }
     for (const node of this.nodes.values()) {
-      if (!validAt(node.time_meta, t)) continue
+      if (node.forgotten || !validAt(node.time_meta, t)) continue
       items.push(this.toRetrievableNode(node))
     }
     return items
@@ -464,11 +534,7 @@ export class MemoryStore {
     const current = this.nodes.get(id)
     if (current === undefined) throw new Error(`node not found: ${id}`)
     if (isValidNode(current)) {
-      await this.putNode({
-        ...current,
-        time_meta: { ...current.time_meta, invalid_at: at },
-        superseded_by: supersededBy,
-      })
+      await this.putNode(retiredNode(current, supersededBy, at))
     }
   }
 

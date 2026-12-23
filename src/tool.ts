@@ -6,6 +6,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Config } from './config.js'
 import { cosine } from './metrics.js'
+import { estimateTokens, redactSecrets } from './tokens.js'
 import { inspireSeed, localDateKey, mulberry32, sampleInspirations } from './inspire.js'
 import type { RetrieveOptions } from './retrieval.js'
 import type { MemoryRetriever } from './retrieval.js'
@@ -87,26 +88,33 @@ export function parseAt(raw: string): number | undefined {
   return Number.isNaN(parsed) || parsed <= 0 ? undefined : parsed
 }
 
-/** Render retrieval winners as a prompt-section block (design §5.2). */
-export function formatMemories(result: RetrievalResult, max: number, header: string): string {
-  if (result.top.length === 0) return ''
-  const lines = result.top.slice(0, max).map((candidate, i) => {
-    const score = candidate.relevance ?? candidate.cue ?? candidate.cos
-    const gistTag = candidate.item.layer === 'semantic' ? ' type=gist' : ''
-    return `${i + 1}. ${candidate.item.text}  [id=${candidate.id} score=${score.toFixed(3)} tier=${candidate.item.tier}${gistTag}]`
-  })
-  return `${header}\n${lines.join('\n')}`
+export interface DisplayedMemories {
+  text: string
+  top: readonly ScoredCandidate[]
 }
 
-export function createMemorySearchTool(deps: MemorySearchDeps) {  const maxResults = deps.config.tool.maxResults
+/** 完整保留入选事实，不把半句话当成记忆。只对实际展示的条目记账。 */
+export function formatMemories(result: RetrievalResult, section: Config['section'], mood = ''): DisplayedMemories {
+  const top: ScoredCandidate[] = []
+  let text = section.header
+  for (const candidate of result.top) {
+    if (top.length >= section.maxMemories) break
+    const line = `\n- ${candidate.item.text.replace(/\s+/g, ' ')}`
+    if (estimateTokens(text + line) > section.maxTokens) continue
+    text += line
+    top.push(candidate)
+  }
+  if (top.length === 0) text = ''
+  else if (mood && estimateTokens(`${text}\n${mood}`) <= section.maxTokens) text += `\n${mood}`
+  return { text, top }
+}
+
+export function createMemorySearchTool(deps: MemorySearchDeps) {
+  const maxResults = deps.config.tool.maxResults
   return defineTool({
     name: 'memory_search',
     description:
-      'Search the user\'s long-term memory. Ranking is semantic (embedding recall, ' +
-      'hubness-corrected distinctiveness, cross-encoder relevance, diversity): a ' +
-      'decade-old but relevant memory outranks a recent irrelevant one. Superseded ' +
-      'memories are excluded unless you pass `at` to query a past memory state. Use ' +
-      'this whenever prior preferences, decisions or facts may matter.',
+      'Recall relevant long-term facts, preferences and decisions. Use at for historical versions.',
     parameters: {
       query: { type: 'string', required: true, description: 'What to recall, in natural language.' },
       // 注：参数 DSL 不支持数值边界（仅 type/enum/const/注解键），limit ≥ 1 在
@@ -115,9 +123,7 @@ export function createMemorySearchTool(deps: MemorySearchDeps) {  const maxResul
       at: {
         type: 'string',
         description:
-          'Optional time-travel point, ISO 8601 or epoch milliseconds: search the memory ' +
-          'state as of that time instead of now (superseded memories from before that point ' +
-          'resurface). Use for questions about what was true at some past moment.',
+          'Past point in time (ISO 8601 or epoch milliseconds).',
       },
     },
     output: {
@@ -162,7 +168,7 @@ export function createMemorySearchTool(deps: MemorySearchDeps) {  const maxResul
     },
     presentCall: (args) => ({
       card: 'generic',
-      title: `memory_search: ${args.query}`,
+      title: `memory_search: ${redactSecrets(args.query)}`,
       kind: 'search',
     }),
     presentResult: (_args) => ({
@@ -195,7 +201,7 @@ export function createMemorySearchTool(deps: MemorySearchDeps) {  const maxResul
         return badLimit
       }
       const scope = await deps.resolve(exec.agent)
-      const result = await scope.retriever.retrieve(args.query, {
+      const result = await scope.retriever.retrieve(redactSecrets(args.query), {
         recentTurns: deps.recentTurns(exec.agent),
         signal: exec.signal,
         topK: args.limit ?? maxResults,
@@ -204,7 +210,7 @@ export function createMemorySearchTool(deps: MemorySearchDeps) {  const maxResul
       } satisfies RetrieveOptions)
       scope.recordRetrieval(result)
       const output: SearchOutput = {
-        query: args.query,
+        query: redactSecrets(args.query),
         expandedQuery: result.expandedQuery,
         memories: result.top.map(toHit),
         suppressedCount: result.suppressed.length,
@@ -255,7 +261,92 @@ export function createMemoryAddTool(deps: {
     async execute(args, exec): Promise<AddOutput> {
       const text = args.text.trim()
       if (!text) return { added: false, error: "'text' must not be blank" }
+      if (redactSecrets(text) !== text) return { added: false, error: 'Do not save credentials or secrets.' }
       return deps.add(exec.agent, text, exec.signal)
+    },
+  })
+}
+
+interface UpdateOutput {
+  updated: boolean
+  id?: string
+  error?: string
+}
+
+export function createMemoryUpdateTool(deps: {
+  update: (agent: Agent | undefined, id: string, text: string, signal: AbortSignal) => Promise<UpdateOutput>
+}) {
+  return defineTool({
+    name: 'memory_update',
+    description: 'Correct a current memory by ID from memory_search. Retains history. Only for confirmed corrections.',
+    parameters: {
+      id: { type: 'string', required: true },
+      text: { type: 'string', required: true, description: 'Complete replacement fact, without secrets.' },
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          updated: { type: 'boolean', required: true },
+          id: { type: 'string' },
+          error: { type: 'string' },
+        },
+      },
+      render: (_args, value: UpdateOutput) => [{
+        type: 'text',
+        text: value.error ? `memory_update failed: ${value.error}`
+          : `${value.updated ? 'Memory updated' : 'Memory unchanged'} [id=${value.id}]`,
+      }],
+    },
+    presentCall: () => ({ card: 'generic', title: 'memory_update', kind: 'edit' }),
+    presentResult: () => ({ card: 'generic', title: 'memory_update' }),
+    async execute(args, exec): Promise<UpdateOutput> {
+      const id = args.id.trim()
+      const text = args.text.trim()
+      if (!id || !text) return { updated: false, error: 'id and text must not be blank' }
+      if (redactSecrets(text) !== text) return { updated: false, error: 'Do not save credentials or secrets.' }
+      return deps.update(exec.agent, id, text, exec.signal)
+    },
+  })
+}
+
+interface ForgetOutput {
+  forgotten: boolean
+  error?: string
+}
+
+export function createMemoryForgetTool(deps: {
+  forget: (agent: Agent | undefined, id: string, signal: AbortSignal) => Promise<boolean>
+}) {
+  return defineTool({
+    name: 'memory_forget',
+    description: 'Only on explicit user request, hide one ID from all recall including historical search. Not physical erasure.',
+    parameters: {
+      id: { type: 'string', required: true, description: 'Exact memory_search result ID.' },
+      confirm: { type: 'boolean', required: true, description: 'True to confirm the user requested forgetting.' },
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          forgotten: { type: 'boolean', required: true },
+          error: { type: 'string' },
+        },
+      },
+      render: (_args, value: ForgetOutput) => [{
+        type: 'text',
+        text: value.forgotten ? 'Memory excluded from recall; stored history was not erased.'
+          : `memory_forget refused: ${value.error}`,
+      }],
+    },
+    presentCall: () => ({ card: 'generic', title: 'memory_forget', kind: 'delete' }),
+    presentResult: () => ({ card: 'generic', title: 'memory_forget' }),
+    async execute(args, exec): Promise<ForgetOutput> {
+      const id = args.id.trim()
+      if (!id || !args.confirm) return { forgotten: false, error: 'Requires an ID and confirm=true.' }
+      return await deps.forget(exec.agent, id, exec.signal)
+        ? { forgotten: true }
+        : { forgotten: false, error: 'Unknown or already forgotten memory ID.' }
     },
   })
 }
@@ -383,7 +474,7 @@ export function createMemoryInspireTool(deps: MemoryInspireDeps) {
     },
     presentCall: (args) => ({
       card: 'generic',
-      title: `memory_inspire${args.topic !== undefined ? `: ${args.topic}` : ''}`,
+      title: `memory_inspire${args.topic !== undefined ? `: ${redactSecrets(args.topic)}` : ''}`,
       kind: 'search',
     }),
     presentResult: () => ({
