@@ -1,11 +1,12 @@
 /**
  * Runtime orchestration: wires storage, embedding, judges, the write path
- * and the retrieval pipeline into the two model-reachable channels (§5.2):
+ * and the retrieval pipeline into the model-reachable channels (§5.2):
  *
  *  1. automatic injection — an agent-scoped `system-prompt/assemble`
  *     waterfall listener that runs the retrieval chain and appends the top
  *     memories as a prompt section for every step;
- *  2. on-demand recall — the `memory_search` tool.
+ *  2. on-demand recall — `memory_search` and `memory_inspire`;
+ *  3. immediate writes — `memory_add`, independent of turn-end extraction.
  *
  * Write observation listens to persistent `session/event`s (user/message,
  * assistant/message, turn/end) and batches candidate extraction per turn
@@ -41,9 +42,9 @@ import { ScoreKeeper } from './scoring.js'
 import { SleepCycle } from './sleep-cycle.js'
 import { ScopeRegistry, scopeKeyOfAgent, scopeKeyOfSession, unitNameFor } from './scope.js'
 import type { Config } from './config.js'
-import type { MoodState, RetrievalResult } from './types.js'
+import type { MemoryOrigin, MoodState, RetrievalResult } from './types.js'
 import { WritePipeline } from './write-path.js'
-import { createMemoryClearTool, createMemoryInspireTool, createMemorySearchTool, formatMemories } from './tool.js'
+import { createMemoryAddTool, createMemoryClearTool, createMemoryInspireTool, createMemorySearchTool, formatMemories } from './tool.js'
 
 /** Extract visible text from a message's content blocks. */
 export function messageText(message: Message): string {
@@ -62,6 +63,9 @@ interface SessionState {
   recent: TurnMessage[]
   /** This turn's not-yet-processed messages. */
   pending: TurnMessage[]
+  /** 发起工具调用的助手消息可能只有 tool-call，没有可抽取的文本。 */
+  assistantOrigin?: MemoryOrigin
+  addedThisTurn?: boolean
   watermark: number
   /** 会话的工作区 scope 键（首事件时由 session.header.cwd 解析，M2）。 */
   scopeKey?: string
@@ -153,6 +157,25 @@ export class MemoryRuntime {
         recentTurns: (agent) => this.recentTurnsFor(agent),
         config: this.config,
       }))
+
+      // intake.session.enabled=false 承诺完全停写，不能经工具绕过。
+      if (this.config.intake.session.enabled) {
+        this.ctx.tools.register(createMemoryAddTool({
+          add: async (agent, text, signal) => {
+            const state = agent?.session ? this.stateFor(agent.session) : undefined
+            const rt = await this.scopedFor(scopeKeyOfAgent(agent, this.config))
+            const result = await rt.write.add(text, state?.assistantOrigin, signal)
+            if (result.added) {
+              rt.newSinceSleep++
+              if (state) {
+                state.addedThisTurn = true
+                state.lastResult = undefined
+              }
+            }
+            return result
+          },
+        }))
+      }
 
       // 灵感通道（P3-4）：随机探索采样，仅情绪白名单（陪伴）工作区放行，
       // agent 工作区调用返回规范拒绝值——助手场景零影响
@@ -275,7 +298,8 @@ export class MemoryRuntime {
           break
         }
         case 'assistant/message': {
-          const message = (event.data as { message: AssistantMessage }).message
+          const { message, turn } = event.data as { message: AssistantMessage; turn: number }
+          state.assistantOrigin = { session_id: session.id, turn, seq: event.seq }
           this.pushMessage(state, event, 'assistant', messageText(message))
           break
         }
@@ -283,7 +307,9 @@ export class MemoryRuntime {
           const batch = state.pending
           state.pending = []
           state.watermark = event.seq
-          if (batch.length === 0) break
+          state.assistantOrigin = undefined
+          if (batch.length === 0 && !state.addedThisTurn) break
+          state.addedThisTurn = false
           const turn = (event.data as { turn: number }).turn
           const sessionId = session.id
           const scopeKey = state.scopeKey

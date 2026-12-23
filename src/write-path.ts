@@ -1,6 +1,6 @@
 /**
- * 写入路径（设计 §5.1 + §2.5 完整版）：turn/end 后对本轮消息批量抽取候选，
- * 再对每条候选执行 O(1) 次模型调用：嵌入（批量一次）→ M5 判分 → ANN 近邻
+ * 写入路径（设计 §5.1 + §2.5 完整版）：turn/end 批量抽取候选，或 memory_add
+ * 直接提供一条陈述。两者共用嵌入 → M5 判分 → ANN 近邻
  * （有效记录含已压缩者 + 有效语义节点）→ 矛盾判定（时间重叠才软失效；
  * 目标可以是语义节点）→ S 初始化为 imp → 落库并刷新 r_m / red 邻域统计。
  */
@@ -13,7 +13,9 @@ import {
   judgeImportance,
   type TurnMessage,
 } from './judges.js'
-import type { EmbeddingProvider, InternalLlm, MemoryRecord, MemoryTier, SemanticNode } from './types.js'
+import type {
+  EmbeddingProvider, ImportanceVerdict, InternalLlm, MemoryOrigin, MemoryRecord, MemoryTier, SemanticNode,
+} from './types.js'
 
 /** 存储层最小依赖（由 MemoryStore 结构满足；窄接口保持可测）。 */
 export interface MemoryStoreLike {
@@ -66,6 +68,20 @@ export class WritePipeline {
     this.deps = deps
   }
 
+  /** 模型已选定要保存的事实：不再抽取或按自动抽取阈值丢弃，M5 仍决定初始分层。 */
+  async add(text: string, origin?: MemoryOrigin, signal?: AbortSignal): Promise<{ added: boolean; id: string }> {
+    const existing = this.deps.store.validMemories().find((record) => record.text === text)
+    if (existing) return { added: false, id: existing.id }
+
+    const [vector] = await this.deps.embedding.embed([text], signal)
+    if (!vector) throw new Error('memory_add: embedding provider returned no vector')
+    const verdict = await judgeImportance(this.deps.llm, text, signal)
+    const result = await this.writeCandidate(text, vector, verdict, origin, signal)
+    return 'duplicateId' in result
+      ? { added: false, id: result.duplicateId }
+      : { added: true, id: result.record.id }
+  }
+
   async processTurn(
     sessionId: string,
     turn: number,
@@ -73,7 +89,6 @@ export class WritePipeline {
     signal?: AbortSignal,
   ): Promise<WriteOutcome> {
     const { config } = this.deps
-    const now = this.deps.now ?? Date.now
     const written: MemoryRecord[] = []
     const superseded: { id: string; by: string }[] = []
     let dropped = 0
@@ -109,77 +124,16 @@ export class WritePipeline {
           continue
         }
 
-        const id = crypto.randomUUID()
-        const record: MemoryRecord = {
-          id,
-          text,
-          embedding: vector,
-          imp: verdict.importance,
-          valence: verdict.valence,
-          arousal: verdict.arousal,
-          epi: epiLexical(text),
-          red: 0,
-          r_m: 0,
-          tier: tierOf(verdict.importance, config.tier),
-          con_route: { kind: 'pending' },
-          links: [],
-          S: verdict.importance, // §2.1：S 初始化为 imp；后续动态见 scoring.ts
-          counters: { used_count: 0, suppressed_count: 0 },
-          time_meta: { created_at: now(), valid_at: now() },
-          flags: {},
-          origin: { session_id: sessionId, turn, seq: i },
-        }
-
-        // 矛盾判定（§5.1 第 5 步 / §2.5 完整版）：top 相似且有效的记录（含已
-        // 压缩归档者）与语义节点（gist）一起送判；记录在前、节点在后，确定性有序
-        const neighborRecords = this.deps.store.similar(vector, config.write.contradictionTopK)
-          .filter((n) => n.cos >= config.write.contradictionMinCos)
-        const neighborNodes = this.deps.store.similarNodes(vector, config.write.contradictionTopK)
-          .filter((n) => n.cos >= config.write.contradictionMinCos)
-        const neighbors = [
-          ...neighborRecords.map((n) => ({ id: n.id, text: n.record.text })),
-          ...neighborNodes.map((n) => ({ id: n.id, text: n.node.gist })),
-        ]
-        const judgment = await judgeContradiction(this.deps.llm, text, neighbors, signal)
-
-        if (judgment?.verdict === 'duplicate') {
-          dropped++ // NOOP 路径：既有记忆已覆盖，不重复入库
+        const origin = { session_id: sessionId, turn, seq: i }
+        const result = await this.writeCandidate(text, vector, verdict, origin, signal)
+        if ('duplicateId' in result) {
+          dropped++
           continue
         }
-        if (judgment?.verdict === 'contradicts') {
-          if (judgment.temporal === 'disjoint') {
-            // 时间上不重叠的矛盾（§2.5 完整版）：两条陈述针对不同时期，都真，
-            // 不软失效不建链——旧时记忆是合法的历史状态
-          } else {
-            const againstNode = neighborNodes.some((n) => n.id === judgment.againstId)
-            if (againstNode) {
-              await this.deps.store.softInvalidateNode(judgment.againstId, id, now())
-            } else {
-              await this.deps.store.softInvalidate(judgment.againstId, id, now())
-            }
-            record.links.push({ kind: 'supersedes', target: judgment.againstId })
-            superseded.push({ id: judgment.againstId, by: id })
-          }
-        } else if (judgment?.verdict === 'complements') {
-          record.links.push({ kind: 'complements', target: judgment.againstId })
+        written.push(result.record)
+        if (result.supersededId !== undefined) {
+          superseded.push({ id: result.supersededId, by: result.record.id })
         }
-
-        // P3-2 related 边（度数上限内，graph.ts 去重）：
-        // ① 矛盾调用扩产出——判定顺带标注的主题相关近邻（调用次数零增加）；
-        // ② 同义边——余弦 ≥ graph.synonymCos 的近邻（记录与节点按序混排，确定性）。
-        // 主判定目标除外：它已由 verdict 边承载（supersedes/complements），不重复连 related。
-        const mainTarget = judgment?.againstId
-        const relatedTargets = [
-          ...(judgment?.relatedIds ?? []),
-          ...[...neighborRecords, ...neighborNodes]
-            .filter((n) => n.cos >= config.graph.synonymCos && n.id !== mainTarget)
-            .map((n) => n.id),
-        ]
-        record.links = addRelatedCapped(record.links, relatedTargets, config.graph.maxDegree)
-
-        await this.deps.store.putRecord(record)
-        await this.deps.store.refreshNeighborhood(id, config.retrieval.cslsK)
-        written.push(record)
       } catch (err) {
         // 单条失败不中断整轮（§5.1）；signal 中止则原样上抛
         if (signal?.aborted) throw err
@@ -189,5 +143,75 @@ export class WritePipeline {
     }
 
     return { turn, written, superseded, dropped, ...(extraction.turnMood !== undefined ? { turnMood: extraction.turnMood } : {}) }
+  }
+
+  private async writeCandidate(
+    text: string,
+    vector: readonly number[],
+    verdict: ImportanceVerdict,
+    origin: MemoryOrigin | undefined,
+    signal?: AbortSignal,
+  ): Promise<{ record: MemoryRecord; supersededId?: string } | { duplicateId: string }> {
+    const { config, store, llm, now = Date.now } = this.deps
+    // 记录（含已压缩归档者）在前、语义节点在后，确定性有序。
+    const neighborRecords = store.similar(vector, config.write.contradictionTopK)
+      .filter((n) => n.cos >= config.write.contradictionMinCos)
+    const neighborNodes = store.similarNodes(vector, config.write.contradictionTopK)
+      .filter((n) => n.cos >= config.write.contradictionMinCos)
+    const neighbors = [
+      ...neighborRecords.map((n) => ({ id: n.id, text: n.record.text })),
+      ...neighborNodes.map((n) => ({ id: n.id, text: n.node.gist })),
+    ]
+    const judgment = await judgeContradiction(llm, text, neighbors, signal)
+    signal?.throwIfAborted()
+    if (judgment?.verdict === 'duplicate') return { duplicateId: judgment.againstId }
+
+    const id = crypto.randomUUID()
+    const createdAt = now()
+    const record: MemoryRecord = {
+      id,
+      text,
+      embedding: vector,
+      imp: verdict.importance,
+      valence: verdict.valence,
+      arousal: verdict.arousal,
+      epi: epiLexical(text),
+      red: 0,
+      r_m: 0,
+      tier: tierOf(verdict.importance, config.tier),
+      con_route: { kind: 'pending' },
+      links: [],
+      S: verdict.importance,
+      counters: { used_count: 0, suppressed_count: 0 },
+      time_meta: { created_at: createdAt, valid_at: createdAt },
+      flags: {},
+      ...(origin !== undefined ? { origin } : {}),
+    }
+
+    // 不同时期的陈述都可为真：只有时间重叠的矛盾才软失效旧记忆。
+    let supersededId: string | undefined
+    if (judgment?.verdict === 'contradicts' && judgment.temporal !== 'disjoint') {
+      supersededId = judgment.againstId
+      if (neighborNodes.some((n) => n.id === supersededId)) {
+        await store.softInvalidateNode(supersededId, id, createdAt)
+      } else {
+        await store.softInvalidate(supersededId, id, createdAt)
+      }
+      record.links.push({ kind: 'supersedes', target: supersededId })
+    } else if (judgment?.verdict === 'complements') {
+      record.links.push({ kind: 'complements', target: judgment.againstId })
+    }
+
+    // 判定标注的主题相关近邻 + 高余弦同义边，排除主判定目标。
+    const relatedTargets = [
+      ...(judgment?.relatedIds ?? []),
+      ...[...neighborRecords, ...neighborNodes]
+        .filter((n) => n.cos >= config.graph.synonymCos && n.id !== judgment?.againstId)
+        .map((n) => n.id),
+    ]
+    record.links = addRelatedCapped(record.links, relatedTargets, config.graph.maxDegree)
+    await store.putRecord(record)
+    await store.refreshNeighborhood(id, config.retrieval.cslsK)
+    return { record, supersededId }
   }
 }

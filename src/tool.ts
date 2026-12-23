@@ -1,7 +1,6 @@
 /**
- * The `memory_search` tool — the model-driven recall channel (§5.2). The
- * tool returns a single canonical JSON value; `render` is a pure projection
- * of that value (tool contract, §5.0).
+ * Model-facing memory tools. Each returns a single canonical JSON value;
+ * `render` is a pure projection of that value (tool contract, §5.0).
  */
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -212,6 +211,51 @@ export function createMemorySearchTool(deps: MemorySearchDeps) {  const maxResul
         ...(at !== undefined ? { at } : {}),
       }
       return output
+    },
+  })
+}
+
+interface AddOutput {
+  added: boolean
+  id?: string
+  error?: string
+}
+
+export function createMemoryAddTool(deps: {
+  add: (agent: Agent | undefined, text: string, signal: AbortSignal) => Promise<{ added: boolean; id: string }>
+}) {
+  return defineTool({
+    name: 'memory_add',
+    description:
+      'Save one durable fact, user preference, constraint or confirmed decision to long-term memory now. ' +
+      'Use when the user asks you to remember something or as soon as an important detail is confirmed ' +
+      'during a long task, before it falls out of context. Do not save secrets, guesses or temporary progress.',
+    parameters: {
+      text: { type: 'string', required: true, description: 'One concise, self-contained statement in the user’s language.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          added: { type: 'boolean', required: true },
+          id: { type: 'string' },
+          error: { type: 'string' },
+        },
+      },
+      render: (_args, value: AddOutput) => [{
+        type: 'text',
+        text: value.error !== undefined
+          ? `memory_add failed: ${value.error}`
+          : `${value.added ? 'Memory saved' : 'Memory already exists'} [id=${value.id}]`,
+      }],
+    },
+    presentCall: () => ({ card: 'generic', title: 'memory_add', kind: 'edit' }),
+    presentResult: () => ({ card: 'generic', title: 'memory_add' }),
+    async execute(args, exec): Promise<AddOutput> {
+      const text = args.text.trim()
+      if (!text) return { added: false, error: "'text' must not be blank" }
+      return deps.add(exec.agent, text, exec.signal)
     },
   })
 }

@@ -247,7 +247,7 @@ curl http://127.0.0.1:8081/health
 - 启动日志：`[dsh-mem] started: backend=…, workspaceScope=…, clearTool=…`；首个会话事件后：`scope opened: unit=… (N valid memories)`；
 - 每轮 `turn/end` 后（有写入时）：`turn N: wrote X, superseded Y, dropped Z`；
 - 睡眠周期触发后：`sleep cycle: C clusters (M migrated, G gated), refreshed R records / N nodes, decayed R'/N'`；
-- 聊天 UI 出现 `memory_search` 工具卡片（陪伴白名单工作区另有 `memory_inspire` 卡片；开启 `tool.clear` 后另有 `memory_clear` 卡片）；库非空且命中时，`memory_search` 结果与自动记忆 section 出现在上下文（语义节点带 `gist` 标记）；
+- 默认可调用 `memory_search` 和 `memory_add`（陪伴白名单工作区另有 `memory_inspire`；开启 `tool.clear` 后另有 `memory_clear`）；库非空且命中时，`memory_search` 结果与自动记忆 section 出现在上下文（语义节点带 `gist` 标记）；
 - storage 介质上出现 unit：json 后端每 unit 一个 `~/.dsh/storages/<unit>.json`；sqlite 后端全部 unit 在同一 `<path>.sqlite` 内（表名 `u_<unit>_episodic` / `u_<unit>_semantic`）。
 
 ## 产出结果
@@ -318,6 +318,19 @@ Relevant long-term memories (semantic retrieval; recency was not a factor):
   ]
 }
 ```
+
+### 2c. `memory_add` 工具（模型主动记忆）
+
+用户要求「记住这件事」，或长任务中刚确认重要偏好、约束、决定时，模型可以当场保存，不必等到 `turn/end`。每次传入一条能脱离上下文独立理解的陈述，例如：
+
+```json
+{ "text": "本项目的生产数据库使用 PostgreSQL，SQLite 仅用于本地测试。" }
+```
+
+- `text` 必填，去掉首尾空白后直接写入当前工作区。空白文本返回 `error`，不写库。
+- 新增成功返回 `{ "added": true, "id": "…" }`，同一轮即可用 `memory_search` 检索。原文相同或判定为语义重复时，返回 `added: false` 和已有记录或语义节点的 `id`。
+- 主动写入跳过候选抽取和 `write.minImportance` 筛选，仍按重要性评分分层，沿用矛盾判定和软失效规则。回合结束仍会自动总结，抽到相同内容时按原规则去重。
+- `tool.enabled` 和 `intake.session.enabled` 均为 `true` 时可用（默认）。关闭后者同时停用自动写入和 `memory_add`，不影响检索。
 
 ### 3. 持久记忆库（经宿主 ctx.storage 持久化，介质由存储后端决定）
 
@@ -571,7 +584,7 @@ src/
 | `sleep.epiThreshold`(0.5) | gist 的 M6 epi 迁移阈值（低于才迁语义层） |
 | `sleep.conWindow`(1000) / `conAttachSigma`(0.5) / `conNewNodeSigma`(−1) / `conNewNodeMinImp`(7) / `attachGain`(0.5) | M4 路由：z 基线窗口与三档路由阈值、挂入增益 |
 | `section.enabled` / `maxMemories`(5) / `header` | 自动注入通道 |
-| `tool.enabled` / `maxResults`(5) / `clear`(false) | memory_search 与 memory_inspire 工具；`clear` 开启 `memory_clear`（按工作区硬删除全部长期记忆的开发/测试工具，唯一违反「永不删除」的操作，仅供测试迭代） |
+| `tool.enabled` / `maxResults`(5) / `clear`(false) | `memory_search`、`memory_add`（还需开启 `intake.session.enabled`）与 `memory_inspire`；`clear` 单独开启 `memory_clear`（按工作区硬删除全部长期记忆的开发/测试工具，仅供测试迭代） |
 | `inspire.counterProbability`(0.25) | 灵感通道 counter 情绪对冲臂的切换概率（P3-4，仅 `emotion.workspaces` 白名单工作区 + `mood:'counter'` 参数时生效） |
 
 ## 排障

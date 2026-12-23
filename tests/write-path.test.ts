@@ -139,6 +139,34 @@ function importances(score: number): string[] {
   return [`{"importance":${score},"valence":0,"arousal":0,"reasons":["decision"]}`]
 }
 
+describe('WritePipeline.add', () => {
+  it('主动保存不受抽取阈值限制；同轮结束再抽到同一句时不重复入库', async () => {
+    const text = '发布前须让值班同事确认'
+    const origin = { session_id: 's1', turn: 4, seq: 17 }
+    const store = new FakeStore()
+    const llm = new FakeLlm([...importances(2), JSON.stringify({ memories: [text] })])
+    const pipeline = new WritePipeline({ llm, embedding, store, config })
+
+    const result = await pipeline.add(text, origin)
+    expect(result.added).toBe(true)
+    expect(store.records.get(result.id)).toMatchObject({ text, origin, imp: 2, S: 2 })
+    expect(await pipeline.add(text, origin)).toEqual({ added: false, id: result.id })
+    const outcome = await pipeline.processTurn('s1', 4, [{ role: 'user', text }])
+    expect(outcome.written).toEqual([])
+    expect(outcome.dropped).toBe(0)
+    expect(store.records.size).toBe(1)
+  })
+
+  it('近义陈述返回已有记忆 ID，不把判重误报为新增', async () => {
+    const store = new FakeStore()
+    store.records.set('db', makeRecord({ id: 'db', text: '生产环境用 PostgreSQL' }))
+    const llm = new FakeLlm([...importances(8), '{"index":0,"verdict":"duplicate"}'])
+    const pipeline = new WritePipeline({ llm, embedding, store, config })
+    expect(await pipeline.add('生产库是 Postgres')).toEqual({ added: false, id: 'db' })
+    expect(store.records.size).toBe(1)
+  })
+})
+
 describe('WritePipeline.processTurn', () => {
   it('全流程：抽取→M5→（无矛盾）→入库→刷新邻域；S=imp、tier 正确', async () => {
     const store = new FakeStore()
